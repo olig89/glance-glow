@@ -56,10 +56,12 @@ function savePref(key, value) {
   }
 }
 
-const hhmm = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "");
+// Times come as ISO strings, or (logbook entries) as seconds since the epoch.
+const toDate = (t) => new Date(typeof t === "number" ? t * 1000 : t);
+const hhmm = (t) => (t ? toDate(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "");
 function when(iso) {
   if (!iso) return "";
-  const d = new Date(iso);
+  const d = toDate(iso);
   const today = d.toDateString() === new Date().toDateString();
   return today ? hhmm(iso) : `${d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })} ${hhmm(iso)}`;
 }
@@ -298,8 +300,8 @@ class GlanceGlowPanel extends Base {
         ${d.alerts
           .map(
             (a, i) => `
-          <div class="alert card ${this._dragging === a.id ? "dragging" : ""}" role="listitem" data-alert="${esc(a.id)}" ${admin ? `draggable="true"` : ""}>
-            ${admin && n > 1 ? `<span class="handle" title="Drag to reorder" aria-hidden="true"><ha-icon icon="mdi:drag-vertical"></ha-icon></span>` : ""}
+          <div class="alert card ${this._dragging === a.id ? "dragging" : ""}" role="listitem" data-alert="${esc(a.id)}">
+            ${admin && n > 1 ? `<span class="handle" draggable="true" title="Drag to reorder" aria-hidden="true"><ha-icon icon="mdi:drag-vertical"></ha-icon></span>` : ""}
             <button class="open" data-open="${esc(a.id)}" aria-label="${esc(a.name)}: details">
               ${this._lamp(a)}
               <span class="grow">
@@ -366,7 +368,8 @@ class GlanceGlowPanel extends Base {
   }
 
   _blockProblems(a) {
-    const rows = [];
+    const rows = (a.errors || []).map(esc);
+    if (a.last_action_error) rows.push(`Last action failed: ${esc(a.last_action_error)}`);
     for (const b of a.config?.blocks || []) {
       const status = a.blocks?.[b.id];
       const title = this._kind(b.kind)?.title || b.kind;
@@ -395,7 +398,8 @@ class GlanceGlowPanel extends Base {
   _house(d) {
     const draft = this._houseDraft;
     const house = draft || d.house || { house_blocks: [], default_snooze_minutes: 60 };
-    const houseKinds = (this._catalogue?.kinds || []).filter((k) => k.house);
+    // One house block per kind: an alert's own block of a kind replaces the house's.
+    const houseKinds = (this._catalogue?.kinds || []).filter((k) => k.house && !house.house_blocks.some((b) => b.kind === k.kind));
     const errors = mapErrors(draft?.errors || [], "house_blocks", (i) => this._kind(house.house_blocks[i]?.kind)?.schema);
     const blocks = house.house_blocks
       .map((b, i) => this._blockCard(b, i, d.house?.blocks?.[b.id], errors.rows[i], "house"))
@@ -412,7 +416,7 @@ class GlanceGlowPanel extends Base {
         ? `<div class="addrow">${houseKinds
             .map((k) => `<button class="btn" data-add-house="${esc(k.kind)}"><ha-icon icon="mdi:plus"></ha-icon> ${esc(k.title)}</button>`)
             .join("")}</div>`
-        : `<p class="meta">This version has no block that can be a house block yet.</p>`}
+        : (this._catalogue?.kinds || []).some((k) => k.house) ? "" : `<p class="meta">This version has no block that can be a house block.</p>`}
       <div class="savebar">
         <button class="btn primary" data-action="save-house" ${draft ? "" : "disabled"}>Save</button>
         <button class="btn" data-action="cancel-house" ${draft ? "" : "disabled"}>Cancel</button>
@@ -595,14 +599,17 @@ class GlanceGlowPanel extends Base {
 
   _bindDrag() {
     const root = this.shadowRoot;
-    root.querySelectorAll(".alert[draggable]").forEach((el) => {
-      el.addEventListener("dragstart", (ev) => {
+    // Only the handle drags (a drag from the card's text would fight with tapping it).
+    root.querySelectorAll(".alert").forEach((el) => {
+      const handle = el.querySelector(".handle");
+      handle?.addEventListener("dragstart", (ev) => {
         this._dragging = el.dataset.alert;
         ev.dataTransfer.effectAllowed = "move";
         ev.dataTransfer.setData("text/plain", el.dataset.alert);
+        ev.dataTransfer.setDragImage(el, 20, 20);
         el.classList.add("dragging");
       });
-      el.addEventListener("dragend", () => {
+      handle?.addEventListener("dragend", () => {
         if (this._dragging) {
           this._dragging = null;
           this._render();
