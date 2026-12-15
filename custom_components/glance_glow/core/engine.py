@@ -24,8 +24,9 @@ the alert is evaluated as if that modifier were absent (the error stays); a fail
 nothing; a failed output is skipped. Blocks whose stored settings no longer validate are skipped
 (a modifier's value passes through) and reported. Unknown kinds are skipped.
 
-Modes: ``off`` shows off and holds nothing: its block slices are dropped, so nothing stale fires
-when it's turned back on; its outputs still render (unlit, not live). ``log_only`` computes
+Modes: ``off`` shows off and **forgets what the inputs remember**: its input blocks' slices are
+dropped, so no stale latch fires when it's turned back on; the other blocks' slices (an
+Acknowledge's set) are kept; its outputs still render (unlit, not live). ``log_only`` computes
 everything; its claims are not live and its effects are dry runs.
 
 No block kind is named here: what a block does is its own business.
@@ -205,6 +206,8 @@ class _AlertRun:
         self.errors: list[BlockError] = []
         self.notes: list[str] = []
         self.skip: set[str] = set()  # modifiers skipped after a hold ran out
+        self.inputs = {b.id for b in effective if Stage.INPUT in b.stages}
+        self.proposed: tuple[Proposal, ...] = ()  # this evaluation's input proposals
         self.held_since = runtime.held_since
 
     # --- helpers -----------------------------------------------------------------------------
@@ -220,7 +223,7 @@ class _AlertRun:
             press=self.inp.press if self._pressed else None,
             default_snooze_minutes=self.house.default_snooze_minutes,
             conditions=self.inp.conditions, calendars=self.inp.calendars,
-            calendar_statuses=self.inp.calendar_status, shown=shown,
+            calendar_statuses=self.inp.calendar_status, shown=shown, proposals=self.proposed,
         )
 
     def store(self, block: BlockKind, data: Slice) -> None:
@@ -269,7 +272,9 @@ class _AlertRun:
         held = False
         if self.mode is Mode.OFF:
             shown = Shown.off(self._off_since(), "Mode is off")
-            self.slices = {}  # nothing held: a block turned back on starts fresh
+            # Off forgets what the inputs remember (a latch, a held occurrence), so nothing stale
+            # fires when it's turned back on; other blocks (an acknowledged set) keep theirs.
+            self.slices = {k: v for k, v in self.slices.items() if k not in self.inputs}
             self.held_since = None
             if self._pressed:
                 handled = False
@@ -339,15 +344,15 @@ class _AlertRun:
             if would:
                 # log_only: report what would have happened; change nothing.
                 self.effects.append(Log(alert_id=self.alert.id, block_id=block.id, dry_run=True,
-                                        message=f"{press.gesture} in {state.value}: "
-                                                f"would be handled by {block.kind}"))
+                                        message=f"{press.gesture} in {state.label}: "
+                                                f"would be handled by {block.title or block.kind}"))
                 return True
             self.store(block, result.slice)
             if result.consume:
                 self.consume()
             return True
         self.effects.append(Log(alert_id=self.alert.id, dry_run=would,
-                                message=f"{press.gesture} in {state.value}: nothing to do here"))
+                                message=f"{press.gesture} in {state.label}: nothing to do here"))
         return False
 
     def consume(self) -> None:
@@ -367,6 +372,7 @@ class _AlertRun:
             self.raised(block, "consume", err)
 
     def show(self, effects: list[Effect]) -> Shown:
+        self.proposed = ()
         proposals: list[Proposal | None] = []
         for block in self.staged(Stage.INPUT):
             try:
@@ -378,6 +384,7 @@ class _AlertRun:
             self.collect(block, proposed.notes, proposed.effects, effects)
             if proposed.proposal is not None and proposed.proposal.state is not AlertState.OFF:
                 proposals.append(proposed.proposal)
+        self.proposed = tuple(p for p in proposals if p is not None)
 
         for block in self.staged(Stage.MODIFIER, Scope.PROPOSAL):
             kept: list[Proposal | None] = []

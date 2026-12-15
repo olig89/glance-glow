@@ -29,8 +29,20 @@ class AlertState(StrEnum):
     def urgency(self) -> int:
         return _URGENCY[self]
 
+    @property
+    def label(self) -> str:
+        """The state's English label, as the page and the sensor's translations show it."""
+        return _LABELS[self]
+
 
 _URGENCY = {state: index for index, state in enumerate(AlertState)}
+_LABELS = {
+    AlertState.OFF: "Off",
+    AlertState.SCHEDULED: "Scheduled",
+    AlertState.RUNNING: "Running",
+    AlertState.HEADS_UP: "Heads up",
+    AlertState.NEEDS_YOU: "Needs you",
+}
 
 
 class Mode(StrEnum):

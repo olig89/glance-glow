@@ -8,13 +8,15 @@ occurrence). A snoozed alert still has its proposal underneath, so acknowledging
 that (and the snooze ends with it).
 
 As a modifier: hides an acknowledged proposal while its key is the same. A lower-urgency input
-that is still valid then shows. The acknowledged set is pruned after 7 days.
+that is still valid then shows. **An acknowledgement lasts as long as its occurrence**: an entry is
+kept while its source still proposes that key (``ctx.proposals``, every input's proposal in this
+evaluation), and pruned once it hasn't for 7 days.
+
+Its slice survives the alert's *off* mode (only inputs forget), so an occurrence acknowledged
+before turning an alert off stays acknowledged when it's turned back on.
 """
 
 from __future__ import annotations
-
-from datetime import datetime, timedelta
-from typing import Any
 
 from ..model import (
     GESTURE_ACKNOWLEDGE,
@@ -25,23 +27,14 @@ from ..model import (
     ReactResult,
 )
 from ..schema import SELECT, Field
-from ._common import GESTURE_OPTIONS, STATE_OPTIONS, iso, parse_dt, states_of
+from ._common import GESTURE_OPTIONS, STATE_OPTIONS, iso, prune_acknowledged, states_of
 from .base import BlockKind, EvalContext, Modified, Scope, Stage
 
-KEEP = timedelta(days=7)
 
-
-def pruned(entries: Any, now: datetime) -> list[list[str]]:
-    out = []
-    for entry in entries or ():
-        try:
-            source, key, at = entry
-            when = parse_dt(at)
-        except (TypeError, ValueError):
-            continue
-        if when is not None and now - when < KEEP:
-            out.append([source, key, at])
-    return out
+def pruned(ctx: EvalContext) -> list[list[str]]:
+    """The acknowledged set ``[source, key, acknowledged at, last seen]``, pruned."""
+    current = {(p.source_block_id, p.key) for p in ctx.proposals}
+    return prune_acknowledged(ctx.slice.get("acked"), ctx.now, current, 2)
 
 
 class Acknowledge(BlockKind):
@@ -62,9 +55,9 @@ class Acknowledge(BlockKind):
     )
 
     def modify(self, ctx: EvalContext, value: Proposal) -> Modified:
-        acked = pruned(ctx.slice.get("acked"), ctx.now)
+        acked = pruned(ctx)
         data = {"acked": acked}
-        if any(source == value.source_block_id and key == value.key for source, key, _ in acked):
+        if any(entry[:2] == [value.source_block_id, value.key] for entry in acked):
             return Modified(None, data)
         return Modified(value, data)
 
@@ -78,7 +71,7 @@ class Acknowledge(BlockKind):
         states = states_of(self.settings.get("states"))
         if states and shown.state not in states:
             return ReactResult(ctx.slice)
-        acked = [entry for entry in pruned(ctx.slice.get("acked"), ctx.now)
+        acked = [entry for entry in pruned(ctx)
                  if entry[:2] != [shown.source_block_id, shown.key]]
-        acked.append([shown.source_block_id, shown.key, iso(ctx.now)])
+        acked.append([shown.source_block_id, shown.key, iso(ctx.now), iso(ctx.now)])
         return ReactResult({"acked": acked}, handled=True, consume=True)

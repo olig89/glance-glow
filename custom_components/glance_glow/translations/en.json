@@ -38,7 +38,7 @@
       "mode": {
         "name": "Mode",
         "state": {
-          "off": "Off",
+          "off": "Off (forgets what the inputs remember)",
           "log_only": "Log only",
           "live": "Live"
         }

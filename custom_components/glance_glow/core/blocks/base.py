@@ -134,7 +134,8 @@ class EvalContext:
 
     ``previous`` is what the alert showed after the last evaluation (the state at press time for a
     reaction). ``shown`` is what it shows now: set for ``render`` and ``next_run`` (None in the
-    other hooks). ``restart`` is True on the first evaluation after Home Assistant started:
+    other hooks). ``proposals`` are every input's proposals in this evaluation (empty for inputs
+    and reactions). ``restart`` is True on the first evaluation after Home Assistant started:
     catch-up rules apply and nothing flashes. ``priority`` is the alert's place in the house list
     (-1 for a Test override's render).
     """
@@ -155,6 +156,10 @@ class EvalContext:
     calendars: Mapping[str, tuple[CalendarEvent, ...]] = field(default_factory=dict)
     calendar_statuses: Mapping[str, str] = field(default_factory=dict)
     shown: Shown | None = None
+    # Every input's proposal in this evaluation, before any modifier (set once inputs have
+    # proposed: for modifiers, outputs and next_run). An acknowledged set keeps an entry while its
+    # occurrence is still proposed.
+    proposals: tuple[Proposal, ...] = ()
 
     def condition(self, path: str) -> ConditionAnswer:
         """This block's answer for the condition field at ``path`` (unknown until evaluated)."""

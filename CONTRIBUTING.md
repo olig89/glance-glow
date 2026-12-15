@@ -91,6 +91,12 @@ Rules the engine relies on:
 - A per-proposal modifier is called once per proposal, so **not at all when nothing is
   proposed**: prune its slice (an acknowledged set) on the next call.
 - In `log_only` a press changes nothing: the engine reports what would have happened.
+- **Off forgets what the inputs remember**: while an alert is off, the slices of its input blocks
+  are dropped (no stale latch fires when it's turned back on); every other block keeps its slice
+  (an Acknowledge's set survives). Keep what must outlive Off out of an input.
+- An acknowledged set lasts as long as its occurrence: keep an entry while its source still
+  proposes that key (`ctx.proposals`, every input's proposal this evaluation), and prune it once
+  it hasn't for a while (`prune_acknowledged` in `core/blocks/_common.py`).
 - Never put errors in a `Shown`'s reason (it is a sensor attribute and on the shelf everyone
   sees); raise, and the engine reports it in `AlertResult.errors`.
 - Raising is allowed but costs: a failed input proposes nothing, a failed modifier holds the
