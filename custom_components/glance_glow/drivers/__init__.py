@@ -6,7 +6,8 @@ never re-sends or flashes alert A).
 
 The runtime hands a driver each evaluation's decision for its kind (target → winning claim, or
 None for off; a missing target is left alone) and writes the targets the driver reports lit back
-into ``RuntimeState.lit``.
+into ``RuntimeState.lit``. Every driver is handed the entry's ``RoomRoutines`` (``attach``): the
+one place that talks to Room Routines.
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ from ..core.arbitration import Decision
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
+    from ..adapters.room_routines import RoomRoutines
+
 
 class OutputDriver:
     output_kind: ClassVar[str] = ""
@@ -28,6 +31,11 @@ class OutputDriver:
         # Set by the runtime: ask for an evaluation (after the driver changed a target on its
         # own, e.g. a light that came back, so the runtime records what is lit).
         self.request_evaluation: Callable[[], None] = lambda: None
+        self.room_routines: RoomRoutines | None = None
+
+    def attach(self, room_routines: RoomRoutines) -> None:
+        """Set by the runtime before the first apply (tests may attach their own)."""
+        self.room_routines = room_routines
 
     async def async_apply(self, decision: Decision, lit: Collection[str], restart: bool,
                           claimed: Collection[str] = ()) -> Collection[str]:
