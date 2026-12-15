@@ -156,6 +156,7 @@ async def test_snapshot_marks_unknown_and_invalid_blocks(hass: HomeAssistant, ha
     {"type": f"{DOMAIN}/set_mode", "alert_id": "washer_abc123", "mode": "live"},
     {"type": f"{DOMAIN}/test", "alert_id": "washer_abc123", "state": "needs_you"},
     {"type": f"{DOMAIN}/history", "alert_id": "washer_abc123"},
+    {"type": f"{DOMAIN}/try_light", "light": "light.indicator_1"},
 ])
 async def test_everything_but_subscribe_is_admin_only(
         hass: HomeAssistant, entry, hass_ws_client, hass_read_only_access_token,
@@ -591,3 +592,44 @@ async def test_the_old_scale_becomes_resting_levels_at_the_next_save(
                     "brighten_level": 100}}
     # The old scales stay in the blocks (a downgrade keeps them).
     assert [b["settings"]["scale"] for b in entry.options["alerts"][0]["blocks"]] == [30, 60]
+
+
+# ---- GG-26c: Try ---------------------------------------------------------------------------------
+
+
+async def test_try_light_plays_the_saved_attention(hass: HomeAssistant, lit_entry,
+                                                   hass_ws_client, monkeypatch) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def record(call) -> None:
+        calls.append((call.service, dict(call.data)))
+
+    for service in ("turn_on", "turn_off"):
+        hass.services.async_register("light", service, record)
+    hass.states.async_set("light.indicator_1", "off", {"supported_features": 0})
+    hass.states.async_set("light.indicator_2", "off", {"supported_features": 0})
+    client = await hass_ws_client(hass)
+    result = await _ok(client, type=f"{DOMAIN}/try_light", light="light.indicator_1")
+    assert result == {"ok": True, "played": True}
+    # Brighten to its saved level on the dim white look (it shows nothing now).
+    assert calls[0] == ("turn_on", {"entity_id": "light.indicator_1",
+                                    "rgb_color": [255, 255, 255], "brightness_pct": 90})
+    # Attention none: nothing to play.
+    result = await _ok(client, type=f"{DOMAIN}/try_light", light="light.indicator_2")
+    assert result == {"ok": True, "played": False}
+    # A Room Routines light is refused.
+    runtime = lit_entry.runtime_data
+    monkeypatch.setattr(runtime.room_routines, "room_lights",
+                        lambda: frozenset({"light.indicator_1"}))
+    response = await _call(client, type=f"{DOMAIN}/try_light", light="light.indicator_1")
+    assert response["error"]["code"] == "room_routines"
+    assert len(calls) == 1
+
+
+async def test_try_light_needs_a_running_entry(hass: HomeAssistant, lit_entry,
+                                               hass_ws_client) -> None:
+    assert await hass.config_entries.async_unload(lit_entry.entry_id)
+    await hass.async_block_till_done()
+    client = await hass_ws_client(hass)
+    response = await _call(client, type=f"{DOMAIN}/try_light", light="light.indicator_1")
+    assert response["error"]["code"] == "not_available"

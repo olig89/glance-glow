@@ -90,6 +90,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_save_house,
         ws_set_mode,
         ws_test,
+        ws_try_light,
         ws_history,
     ):
         websocket_api.async_register_command(hass, command)
@@ -643,6 +644,38 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         _refused(connection, msg, _Refused("unknown_alert", "That alert no longer exists"))
         return
     connection.send_result(msg["id"], {"ok": True, "until": test.expires_at.isoformat()})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/try_light",
+    vol.Required("light"): str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_try_light(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
+                       msg: dict[str, Any]) -> None:
+    """**Try** on the Lights list: play a light's attention once with its saved settings, then
+    back to what it shows. Answers ``{"ok": true, "played": bool}`` (False: its attention is
+    none, or it is unavailable). A light a Room Routines room controls is refused
+    (``room_routines``): Glance Glow never writes to it."""
+    try:
+        entry = _need_entry(hass)
+    except _Refused as err:
+        _refused(connection, msg, err)
+        return
+    runtime = _runtime(entry)
+    driver = runtime.drivers.get("light") if runtime is not None else None
+    if runtime is None or driver is None:
+        _not_available(connection, msg)
+        return
+    light = msg["light"]
+    if light in runtime.room_routines.room_lights():
+        _refused(connection, msg, _Refused(
+            "room_routines",
+            "A Room Routines room controls this light: Glance Glow never writes to it"))
+        return
+    played = await driver.async_try(light)
+    connection.send_result(msg["id"], {"ok": True, "played": played})
 
 
 # ---- history -----------------------------------------------------------------------------------
