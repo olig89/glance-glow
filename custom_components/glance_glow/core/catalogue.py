@@ -10,6 +10,7 @@ listed as not supported, skipped by the engine. Never dropped.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 import pkgutil
@@ -221,7 +222,16 @@ class Catalogue:
 
 
 def discover_kinds(package: str = __package__ + ".blocks") -> list[type[BlockKind]]:
-    """Every ``BlockKind`` subclass with a ``kind``, defined in a module of ``package``."""
+    """Every ``BlockKind`` subclass with a ``kind``, defined in a module of ``package``.
+
+    Found once per package and remembered: finding them lists a folder and imports modules,
+    which Home Assistant must not do on its event loop (the HA layer finds them in an executor
+    at setup, so every later call is free)."""
+    return list(_discover(package))
+
+
+@functools.cache
+def _discover(package: str) -> tuple[type[BlockKind], ...]:
     found: list[type[BlockKind]] = []
     pkg = importlib.import_module(package)
     for info in pkgutil.iter_modules(pkg.__path__):
@@ -231,7 +241,7 @@ def discover_kinds(package: str = __package__ + ".blocks") -> list[type[BlockKin
         for _, obj in inspect.getmembers(module, inspect.isclass):
             if issubclass(obj, BlockKind) and obj.kind and obj.__module__ == module.__name__:
                 found.append(obj)
-    return found
+    return tuple(found)
 
 
 def default_catalogue() -> Catalogue:
