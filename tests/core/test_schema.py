@@ -187,3 +187,30 @@ def test_condition_id_changes_with_the_condition() -> None:
     assert condition_id("latch_1", "set", a) != condition_id("latch_1", "set", b)
     assert condition_id("latch_1", "set", a) != condition_id("latch_1", "clear", a)
     assert condition_id("latch_1", "set", a).startswith("latch_1:set:")
+
+
+def test_an_empty_list_is_a_value_not_a_missing_key() -> None:
+    """GG-02d: clearing a multi-select (no physical gestures) must not bring its default back."""
+    schema = (
+        Field("gestures", SELECT, multiple=True, default=["press"],
+              options=(Option("press", "Press"), Option("long_press", "Long press"))),
+        Field("lights", ENTITY, multiple=True, default=["light.indicator_1"]),
+        Field("when", CONDITION),
+        Field("then", ACTION),
+        Field("rows", OBJECTS, fields=(Field("pattern", TEXT),)),
+        Field("reason", TEXT, default="x"),
+    )
+    settings, errors = normalise(schema, {"gestures": [], "lights": [], "when": [], "then": [],
+                                          "rows": [], "reason": ""})
+    assert errors == []
+    assert settings == {"gestures": [], "lights": [], "when": [], "then": [], "rows": [],
+                        "reason": "x"}
+    # A missing key still takes the default; a stored [] round-trips.
+    assert normalise(schema, {})[0] == {"gestures": ["press"], "lights": ["light.indicator_1"],
+                                        "reason": "x"}
+    assert normalise(schema, settings)[0] == settings
+
+
+def test_a_required_list_left_empty_is_still_required() -> None:
+    _, errors = normalise((Field("lights", ENTITY, multiple=True, required=True),), {"lights": []})
+    assert [e.message for e in errors] == ["required"]
