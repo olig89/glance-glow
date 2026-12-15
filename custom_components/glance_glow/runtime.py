@@ -15,7 +15,8 @@ device come or go); the evaluation after that reload follows the restart rules.
 Public API for the rest of the integration (entities, actions, websocket):
 
 - ``house``, ``catalogue``, ``state`` (the ``RuntimeState``), ``view(alert_id)`` → ``AlertView``;
-- ``async_add_listener(callback)``: ``callback(changed_alert_ids)`` after every evaluation;
+- ``async_add_listener(callback)``: ``callback(changed_alert_ids)`` after an evaluation that
+  changed something (``SIGNAL_UPDATE`` is sent too, for the page);
 - ``async_request_evaluation()``; ``async_press(alert_id, gesture, data)``;
   ``async_set_mode(alert_id, mode)``; ``async_test(alert_id, state, looks)``.
 """
@@ -34,6 +35,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
     async_track_point_in_utc_time,
     async_track_time_interval,
@@ -46,6 +48,7 @@ from .const import (
     DOMAIN,
     EVENT_LOGBOOK,
     SAVE_DELAY,
+    SIGNAL_UPDATE,
     STORE_KEY,
     STORE_VERSION,
     TEST_SECONDS,
@@ -472,6 +475,7 @@ class GlanceGlowRuntime:
         if not changed:
             return
         frozen = frozenset(changed)
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE)  # the page's subscription
         for listener in list(self._listeners):
             try:
                 listener(frozen)
