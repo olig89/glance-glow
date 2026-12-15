@@ -173,3 +173,10 @@ def test_look_capabilities_lists_the_lights_effects() -> None:
     assert caps["by_light"] == {L1: ["Pulse", "Rainbow"], L2: ["Pulse", "Strobe"],
                                 "light.indicator_3": []}
     assert Light.look_capabilities({}, states) == {"effects": [], "by_light": {}}
+
+
+def test_look_capabilities_list_an_effect_once_ignoring_case() -> None:
+    states = {L1: {"effect_list": ["Pulse", "rainbow"]}, L2: {"effect_list": ["pulse", "Strobe"]}}
+    caps = Light.look_capabilities({"lights": [L1, L2]}, states)
+    assert caps["effects"] == ["Pulse", "rainbow", "Strobe"]
+    assert caps["by_light"][L2] == ["pulse", "Strobe"]

@@ -74,10 +74,12 @@ class Light(BlockKind):
     @classmethod
     def look_capabilities(cls, settings: Mapping[str, Any],
                           states: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-        """``effects``: every effect some of the lights offer (first light's order first), for the
-        look editor; ``by_light``: each light's own list. The driver sends an effect only to a
-        light that has it. Lights without a state (unavailable, missing) are left out."""
-        effects: dict[str, None] = {}
+        """``effects``: every effect some of the lights offer (first light's order first; one
+        entry per name, ignoring case, in the first light's spelling), for the look editor;
+        ``by_light``: each light's own list. The driver sends an effect only to a light that has
+        it (matched ignoring case, in that light's spelling). Lights without a state
+        (unavailable, missing) are left out."""
+        effects: dict[str, str] = {}  # casefolded -> first spelling
         by_light: dict[str, list[str]] = {}
         for light in settings.get("lights") or ():
             attributes = states.get(light)
@@ -86,5 +88,6 @@ class Light(BlockKind):
             own = [str(e) for e in attributes.get("effect_list") or ()
                    if str(e).lower() not in NO_EFFECT_NAMES]
             by_light[light] = own
-            effects.update(dict.fromkeys(own))
-        return {"effects": list(effects), "by_light": by_light}
+            for effect in own:
+                effects.setdefault(effect.casefold(), effect)
+        return {"effects": list(effects.values()), "by_light": by_light}
