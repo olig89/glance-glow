@@ -197,3 +197,29 @@ test("a cleared multi-select is sent as [] (a missing key would bring its defaul
   // Never set: left out, so the field's default applies on save.
   assert.deepEqual(keepEmptyLists(schema, { state: "needs_you" }, { state: "running" }), { state: "needs_you" });
 });
+
+test("the house's lights: the list, the form, errors and what Default means", async () => {
+  const { houseLights, lightSchema, fromLightForm, lightErrors, defaultsLine, LIGHT_DEFAULTS } = await import("../../custom_components/glance_glow/www/glance-glow-panel.js");
+  // Every light an alert uses (house order), then entries no alert uses.
+  assert.deepEqual(houseLights(["light.b", "light.a"], { "light.z": {}, "light.a": {}, "light.c": {} }), [
+    { entity_id: "light.b", used: true },
+    { entity_id: "light.a", used: true },
+    { entity_id: "light.c", used: false },
+    { entity_id: "light.z", used: false },
+  ]);
+  // The brighten fields only for brighten; a light's attention has no Default.
+  assert.deepEqual(lightSchema("flash").map((f) => f.name), ["resting_level", "attention"]);
+  assert.deepEqual(lightSchema("brighten").map((f) => f.name), ["resting_level", "attention", "brighten_seconds", "brighten_level"]);
+  assert.deepEqual(lightSchema().find((f) => f.name === "attention").selector.select.options.map((o) => o.value), ["none", "flash", "brighten"]);
+  assert.deepEqual(fromLightForm({}), LIGHT_DEFAULTS);
+  assert.deepEqual(fromLightForm({ resting_level: "40", attention: "brighten", brighten_seconds: 5 }), { resting_level: 40, attention: "brighten", brighten_seconds: 5, brighten_level: 100 });
+  assert.equal(fromLightForm({ attention: "default" }).attention, "none");
+  assert.deepEqual(lightErrors([
+    { path: "lights[light.a].resting_level", message: "must be a whole number 1-100" },
+    { path: "lights[light.a]", message: "not a light" },
+    { path: "lights[light.ab].attention", message: "other light" },
+  ], "light.a"), { fields: { resting_level: "must be a whole number 1-100" }, base: "not a light" });
+  assert.equal(defaultsLine({}), "");
+  assert.equal(defaultsLine({ "light.a": { attention: "brighten" }, "light.b": { attention: "none" } }, (id) => id.toUpperCase()),
+    '<p class="meta">Default here: LIGHT.A: Brighten, LIGHT.B: None.</p>');
+});

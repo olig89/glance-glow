@@ -49,7 +49,9 @@ const ERRORS = {
   unreadable: "The stored settings can't be read, so nothing is saved over them.",
   not_available: "Glance Glow isn't running.",
   unauthorized: "Only an administrator can change this.",
+  room_routines: "A Room Routines room controls this light: Glance Glow never writes to it.",
 };
+const ATTENTION_LABEL = { none: "None", flash: "Flash", brighten: "Brighten", default: "Default" };
 const EDITOR_HELP =
   "The editor couldn't load. Open Settings → Automations & scenes once, then come back to this page.";
 
@@ -132,7 +134,7 @@ class GlanceGlowPanel extends Base {
     this._formsReady = null; // null: not tried; true / false: ha-form loaded or not
     this._open = null; // alert id whose detail is open
     this._history = {}; // alert id -> {loading, entries, error}
-    this._houseDraft = null; // {house_blocks, default_snooze_minutes, errors}
+    this._houseDraft = null; // {house_blocks, default_snooze_minutes, lights, errors}
     this._editor = null; // {id (null: new), draft: alert config, errors, effects}
     this._choosing = false; // picking how a new alert starts
     this._dragging = null; // alert id being dragged on the shelf
@@ -439,9 +441,10 @@ class GlanceGlowPanel extends Base {
     try {
       const caps = await this._hass.callWS({ type: "glance_glow/look_capabilities", blocks: ed.draft.blocks || [] });
       if (this._editor !== ed) return;
-      const before = JSON.stringify(ed.effects);
+      const before = JSON.stringify([ed.effects, ed.lights]);
       ed.effects = caps.effects || [];
-      if (JSON.stringify(ed.effects) !== before) this._render();
+      ed.lights = caps.lights || {};
+      if (JSON.stringify([ed.effects, ed.lights]) !== before) this._render();
     } catch (err) {
       /* the effect list just stays as it was */
     }
@@ -476,7 +479,8 @@ class GlanceGlowPanel extends Base {
       <div class="card"><div data-form="alert-info"></div></div>
       ${this._blockStack(d, errors)}
       <h2>Looks</h2>
-      <p class="explain">How each state shows on the alert's lights. A state the alert never reaches can stay as it is; a calendar kind's own look replaces these.${canTest ? " <b>Test</b> shows a look on the real lights for ten seconds, in any mode." : ""}</p>
+      <p class="explain">How each state shows on the alert's lights. A state the alert never reaches can stay as it is; a calendar kind's own look replaces these.${canTest ? " <b>Test</b> shows a look on the real lights for ten seconds, in any mode." : ""} <b>Attention when it starts</b> draws the eye when the state begins: a flash, or a brighten (full brightness for a few seconds, then the look). Default uses each light's own setting (House, Lights).</p>
+      ${defaultsLine(ed.lights, (id) => this._lightName(id))}
       <div class="looks">
         ${LOOK_STATES.map((state) => {
           const own = !!ed.draft.looks?.[state];
@@ -654,6 +658,7 @@ class GlanceGlowPanel extends Base {
       ${this._formsWarning()}
       <h2>Default snooze</h2>
       <div class="card"><div data-form="snooze"></div></div>
+      ${this._lightsSection(d, house)}
       <h2>House blocks</h2>
       ${errors.base.length ? `<div class="card warn">${errors.base.map(esc).join("<br>")}</div>` : ""}
       ${blocks || `<div class="card muted">No house blocks.</div>`}
@@ -666,6 +671,70 @@ class GlanceGlowPanel extends Base {
         <button class="btn primary" data-action="save-house" ${draft ? "" : "disabled"}>Save</button>
         <button class="btn" data-action="cancel-house" ${draft ? "" : "disabled"}>Cancel</button>
       </div>`;
+  }
+
+  _lightName(id) {
+    return this._hass?.states?.[id]?.attributes?.friendly_name || id;
+  }
+
+  // The Lights list: every light an alert's Light block uses, then entries no alert uses.
+  _lightsSection(d, house) {
+    const saved = d.house?.lights || {};
+    const rows = houseLights(d.house?.light_targets || [], house.lights || saved);
+    const errors = this._houseDraft?.errors || [];
+    const running = !!d.running;
+    const cards = rows
+      .map((row) => {
+        const id = row.entity_id;
+        const known = !!this._hass?.states?.[id];
+        const marks = [
+          !row.used ? "No alert uses it" : "",
+          !known ? "Not in Home Assistant" : "",
+        ].filter(Boolean);
+        const base = lightErrors(errors, id).base;
+        const tryable = running && known && (saved[id]?.attention || "none") !== "none";
+        return `<div class="card light" data-light="${esc(id)}">
+          <div class="blockhead">
+            <div class="grow">
+              <div class="blocktitle">${esc(this._lightName(id))}</div>
+              <div class="meta">${esc(id)}${marks.map((m) => ` <span class="tag">${esc(m)}</span>`).join("")}</div>
+            </div>
+            <button class="btn small" data-try="${esc(id)}" ${tryable && !this._lightChanged(id) ? "" : "disabled"} title="Plays the saved attention once on the light" aria-label="Try ${esc(this._lightName(id))}"><ha-icon icon="mdi:play-outline"></ha-icon> Try</button>
+            ${!row.used ? `<button class="iconbtn" data-forget="${esc(id)}" aria-label="Forget ${esc(id)}" title="Forget its settings"><ha-icon icon="mdi:delete-outline"></ha-icon></button>` : ""}
+          </div>
+          <div data-form="light:${esc(id)}"></div>
+          ${base ? `<div class="bad">${esc(base)}</div>` : ""}
+        </div>`;
+      })
+      .join("");
+    return `
+      <h2>Lights</h2>
+      <p class="explain">Each light's own settings. The <b>resting level</b> scales every look's brightness on it (a bright bulb next to small LEDs). The <b>attention</b> is what a look's Default does when its state starts; <b>brighten</b> shows the brighten level for a few seconds, then the look (at night, at most twice the night brightness). <b>Try</b> plays the saved attention on the light${running ? "" : " (while Glance Glow is running)"}.</p>
+      ${cards || `<div class="card muted">No alert shows on a light yet: add a Light output to an alert.</div>`}`;
+  }
+
+  _lightChanged(id) {
+    const draft = this._houseDraft;
+    if (!draft) return false;
+    return JSON.stringify(draft.lights?.[id] ?? null) !== JSON.stringify(this._data?.house?.lights?.[id] ?? null);
+  }
+
+  _updateTry(id) {
+    const btn = this.shadowRoot.querySelector(`[data-try="${CSS.escape(id)}"]`);
+    if (!btn) return;
+    const saved = this._data?.house?.lights?.[id];
+    btn.disabled = !(this._data?.running && this._hass?.states?.[id] && (saved?.attention || "none") !== "none" && !this._lightChanged(id));
+  }
+
+  async _tryLight(id) {
+    const result = await this._call({ type: "glance_glow/try_light", light: id });
+    if (result) {
+      const attention = this._data?.house?.lights?.[id]?.attention || "none";
+      this._notice = result.played
+        ? { text: `${ATTENTION_LABEL[attention]} on ${this._lightName(id)}.` }
+        : { text: `Nothing played on ${this._lightName(id)}: it is unavailable or its attention is None.`, bad: true };
+    }
+    this._render();
   }
 
   _formsWarning() {
@@ -702,6 +771,7 @@ class GlanceGlowPanel extends Base {
       this._houseDraft = {
         house_blocks: JSON.parse(JSON.stringify(h.house_blocks)),
         default_snooze_minutes: h.default_snooze_minutes,
+        lights: JSON.parse(JSON.stringify(h.lights || {})),
         errors: [],
       };
     }
@@ -714,6 +784,7 @@ class GlanceGlowPanel extends Base {
       type: "glance_glow/save_house",
       house_blocks: draft.house_blocks,
       default_snooze_minutes: draft.default_snooze_minutes,
+      lights: draft.lights,
     });
     if (!result) return this._render();
     if (!result.ok) {
@@ -722,7 +793,8 @@ class GlanceGlowPanel extends Base {
       return this._render();
     }
     this._houseDraft = null;
-    this._notice = { text: "House saved." };
+    const missing = (result.warnings || []).length;
+    this._notice = { text: missing ? `House saved. ${missing === 1 ? "One light is" : `${missing} lights are`} not in Home Assistant; ${missing === 1 ? "its settings are" : "their settings are"} kept.` : "House saved." };
     this._render();
   }
 
@@ -802,6 +874,24 @@ class GlanceGlowPanel extends Base {
         error: fieldError(this._houseDraft?.errors, "default_snooze_minutes"),
         set: (v) => {
           this._houseDraftStart().default_snooze_minutes = v.default_snooze_minutes;
+        },
+      };
+    }
+    if (where === "light") {
+      const id = index;
+      const house = this._houseDraft || this._data.house;
+      const current = { ...LIGHT_DEFAULTS, ...(house.lights?.[id] || {}) };
+      const errors = lightErrors(this._houseDraft?.errors || [], id);
+      return {
+        schema: lightSchema(current.attention),
+        data: current,
+        error: errors.fields,
+        set: (v) => {
+          const draft = this._houseDraftStart();
+          const before = draft.lights[id]?.attention ?? current.attention;
+          draft.lights = { ...draft.lights, [id]: fromLightForm(v) };
+          this._updateTry(id);
+          return draft.lights[id].attention !== before && (before === "brighten" || draft.lights[id].attention === "brighten");
         },
       };
     }
@@ -930,6 +1020,17 @@ class GlanceGlowPanel extends Base {
     root.querySelectorAll("[data-reset-look]").forEach((el) =>
       el.addEventListener("click", () => {
         delete this._editor.draft.looks[el.dataset.resetLook];
+        this._render();
+      })
+    );
+    root.querySelectorAll("[data-try]").forEach((el) =>
+      el.addEventListener("click", () => this._tryLight(el.dataset.try))
+    );
+    root.querySelectorAll("[data-forget]").forEach((el) =>
+      el.addEventListener("click", () => {
+        const draft = this._houseDraftStart();
+        const { [el.dataset.forget]: _gone, ...rest } = draft.lights;
+        draft.lights = rest;
         this._render();
       })
     );
@@ -1154,8 +1255,65 @@ export function lookSchema(effects = []) {
     { name: "color", label: "Colour", required: true, selector: { color_rgb: {} } },
     { name: "brightness", label: "Brightness", selector: { number: { min: 1, max: 100, step: 1, mode: "slider", unit_of_measurement: "%" } } },
     { name: "effect", label: "Effect", selector: { select: { mode: "dropdown", custom_value: true, options: options.map((o) => ({ value: o, label: o === "none" ? "None" : o })) } } },
-    { name: "attention", label: "Attention when it starts", selector: { select: { mode: "dropdown", options: ATTENTION_OPTIONS } } },
+    { name: "attention", label: "Attention when it starts", required: true, selector: { select: { mode: "dropdown", options: ATTENTION_OPTIONS } } },
   ];
+}
+
+// ---- the house's lights ----
+
+export const LIGHT_DEFAULTS = { resting_level: 100, attention: "none", brighten_seconds: 3, brighten_level: 100 };
+
+// A light's settings form. The brighten fields show only for brighten.
+export function lightSchema(attention = "none") {
+  const schema = [
+    { name: "resting_level", label: "Resting level", description: "Scales every look's brightness on this light.", selector: { number: { min: 1, max: 100, step: 1, mode: "slider", unit_of_measurement: "%" } } },
+    { name: "attention", label: "Attention", required: true, description: "What a look's Default does when its state starts.", selector: { select: { mode: "dropdown", options: ATTENTION_OPTIONS.filter((o) => o.value !== "default") } } },
+  ];
+  if (attention === "brighten") {
+    schema.push(
+      { name: "brighten_seconds", label: "Brighten for", selector: { number: { min: 1, max: 30, step: 1, mode: "box", unit_of_measurement: "s" } } },
+      { name: "brighten_level", label: "Brighten to", selector: { number: { min: 1, max: 100, step: 1, mode: "slider", unit_of_measurement: "%" } } }
+    );
+  }
+  return schema;
+}
+
+// A light's settings from its form, as stored (missing values: the defaults).
+export function fromLightForm(v) {
+  const out = { ...LIGHT_DEFAULTS };
+  for (const key of ["resting_level", "brighten_seconds", "brighten_level"]) {
+    if (v[key] !== undefined && v[key] !== null && v[key] !== "") out[key] = Number(v[key]);
+  }
+  if (["none", "flash", "brighten"].includes(v.attention)) out.attention = v.attention;
+  return out;
+}
+
+// The Lights list: every light an alert's Light block uses (in house order), then the entries no
+// alert uses (by entity id). ``used`` marks which.
+export function houseLights(targets = [], lights = {}) {
+  const rows = targets.map((id) => ({ entity_id: id, used: true }));
+  const orphans = Object.keys(lights).filter((id) => !targets.includes(id)).sort();
+  return [...rows, ...orphans.map((id) => ({ entity_id: id, used: false }))];
+}
+
+// A save's errors for one light: "lights[light.x].resting_level" -> {fields: {resting_level}, base}.
+export function lightErrors(errors = [], id) {
+  const prefix = `lights[${id}]`;
+  const fields = {};
+  const base = [];
+  for (const e of errors) {
+    if (e.path === prefix) base.push(e.message);
+    else if (e.path.startsWith(`${prefix}.`)) fields[e.path.slice(prefix.length + 1)] = e.message;
+  }
+  return { fields, base: base.join("; ") };
+}
+
+// What a look's Default does on the alert's lights, as one line for the look editor.
+export function defaultsLine(lights = {}, nameOf = (id) => id) {
+  const entries = Object.entries(lights || {});
+  if (!entries.length) return "";
+  const parts = entries.map(([id, s]) => `${esc(nameOf(id))}: ${esc(ATTENTION_LABEL[s.attention] || s.attention)}`);
+  return `<p class="meta">Default here: ${parts.join(", ")}.</p>`;
 }
 
 // A look from the look editor's form, as stored ("none" is no effect). ``flash`` is kept for
@@ -1305,7 +1463,7 @@ const STYLES = `
   .history .when { color: var(--secondary-text-color); font-variant-numeric: tabular-nums; margin-right:6px; }
 
   /* blocks */
-  .block { padding:12px 16px; }
+  .block, .card.light { padding:12px 16px; }
   .block.unknown { opacity:.6; border-style:dashed; }
   .blockhead { display:flex; align-items:flex-start; gap:8px; margin-bottom:4px; }
   .blocktitle { font-weight:500; }

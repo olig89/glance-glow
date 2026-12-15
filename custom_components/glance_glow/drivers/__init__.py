@@ -56,6 +56,10 @@ class OutputDriver:
         """Feedback for a press on these targets, then back to their look. ``cap`` is the
         pressed alert's brightness cap (Night's), if any."""
 
+    async def async_try(self, target: str) -> bool:
+        """The page's **Try**: play the target's own attention once. False: nothing played."""
+        return False
+
     async def async_stop(self) -> None:
         """Unload: cancel timers. Lights are left as they are (a restart takes over from the
         stored ``lit``)."""
