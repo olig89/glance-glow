@@ -113,4 +113,7 @@ decisions without flashing.
   times and condition answers (see `tests/core/test_engine.py` for the pattern).
 - The catalogue-wide test in `tests/core/test_catalogue.py` picks your kind up by itself: its
   schema must be valid and drawable, and its example settings must validate and round-trip.
-- Add the title, description and field labels to `strings.json` (and `translations/en.json`).
+- Title, description and field labels are English, in the kind itself (the catalogue listing
+  carries them to the page). Not in `strings.json`: hassfest refuses keys outside Home
+  Assistant's own sections there (a top-level `blocks` fails validation), so block
+  translations, if they come, need their own file for the page.
