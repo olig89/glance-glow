@@ -11,7 +11,7 @@ into ``RuntimeState.lit``.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from typing import TYPE_CHECKING, ClassVar
 
 from ..core.arbitration import Decision
@@ -25,14 +25,18 @@ class OutputDriver:
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
+        # Set by the runtime: ask for an evaluation (after the driver changed a target on its
+        # own, e.g. a light that came back, so the runtime records what is lit).
+        self.request_evaluation: Callable[[], None] = lambda: None
 
-    async def async_apply(self, decision: Decision, lit: Collection[str],
-                          restart: bool) -> Collection[str]:
+    async def async_apply(self, decision: Decision, lit: Collection[str], restart: bool,
+                          claimed: Collection[str] = ()) -> Collection[str]:
         """Send what changed. ``lit`` is what the runtime state says is lit now; return the
         targets lit after the sends (a failed send keeps that target's previous status).
 
         ``restart`` is True for the first decisions after a start: prime the last-sent cache
-        with their flash tokens without flashing.
+        with their flash tokens without flashing. ``claimed`` is every target some alert's
+        output claims, in any mode (for checks such as the Room Routines guard).
         """
         return lit
 
@@ -46,4 +50,6 @@ class OutputDriver:
 
 def driver_classes() -> dict[str, type[OutputDriver]]:
     """The drivers this version has, by output kind."""
-    return {}
+    from .light import LightDriver
+
+    return {LightDriver.output_kind: LightDriver}

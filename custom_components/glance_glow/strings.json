@@ -9,5 +9,11 @@
     "abort": {
       "single_instance_allowed": "Glance Glow is already set up. Add alerts on its page in the sidebar."
     }
+  },
+  "issues": {
+    "room_routines_lights": {
+      "title": "Glance Glow leaves some lights to Room Routines",
+      "description": "These lights are in a Light output of an alert, but a Room Routines room controls them: {lights}. Glance Glow never writes to a light a room controls, so the alert doesn't show on them. Take them out of the alert's Light block, or out of the room."
+    }
   }
 }
