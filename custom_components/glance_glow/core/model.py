@@ -223,7 +223,8 @@ class Shown:
 class Claim:
     """An output's claim on one target. ``looks`` None = the target should be off. ``priority`` is
     the alert's place in the house list (0 first); ``live`` is False for a log_only alert (it never
-    takes a target from a live one). ``flash_token`` changes when a flash is due."""
+    takes a target from a live one). ``flash_token`` changes when a flash is due. ``test`` marks a
+    Test override's claim (live, priority -1: it wins its targets in any mode)."""
 
     output_kind: str
     target: str
@@ -232,6 +233,23 @@ class Claim:
     looks: LookSet | None
     live: bool = True
     flash_token: str | None = None
+    test: bool = False
+
+
+@dataclass(frozen=True)
+class TestOverride:
+    """The page's **Test**: show ``state`` (with ``looks``, else the alert's look for it) on the
+    alert's outputs until ``expires_at``, in any mode. A newer one replaces an older one (new
+    ``token``). Never stored: it lives in the HA layer and reaches the engine through
+    ``EngineInput.tests``. Outputs render it from a synthetic ``Shown`` with ``since`` None and
+    ``key`` ``"test:<token>"`` (base a flash token on the key)."""
+
+    __test__ = False  # not a pytest test class
+
+    state: AlertState
+    expires_at: datetime
+    token: str
+    looks: LookSet | None = None
 
 
 Claims = tuple[Claim, ...]

@@ -13,12 +13,16 @@ from __future__ import annotations
 import importlib
 import inspect
 import pkgutil
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
+from .arbitration import first_live_claim_wins
 from .blocks.base import STAGE_ORDER, BlockKind, Stage, UnknownBlock
-from .model import Alert, AlertState, BlockConfig, House
-from .schema import FieldError, normalise_look, to_ha_form
+from .model import DEFAULT_SNOOZE_MINUTES, Alert, AlertState, BlockConfig, House
+from .schema import FieldError, iter_conditions, normalise_look, to_ha_form
+
+MIN_SNOOZE_MINUTES = 1
+MAX_SNOOZE_MINUTES = 24 * 60
 
 
 class Catalogue:
@@ -56,13 +60,16 @@ class Catalogue:
 
     def build(self, config: BlockConfig) -> BlockKind:
         """A block instance from stored config. Stored settings were validated on save; they're
-        normalised again here (so defaults added later apply), falling back to the stored
-        settings if they no longer validate (the error surfaces through ``validate_alert``)."""
+        normalised again here (so defaults added later apply). If they no longer validate (an
+        option this version dropped), the block keeps its stored settings and is marked invalid
+        (``block.errors``): the engine skips it and reports the errors on every evaluation."""
         kind = self._kinds.get(config.kind)
         if kind is None:
             return UnknownBlock(config.id, config.settings, config.kind)
         settings, errors = kind.parse_settings(config.settings)
-        return kind(config.id, config.settings if errors else settings)
+        block = kind(config.id, config.settings if errors else settings)
+        block.errors = tuple(errors)
+        return block
 
     def effective_blocks(self, alert: Alert, house: House) -> list[BlockKind]:
         """The alert's own blocks, then the house blocks of any kind the alert doesn't have
@@ -71,6 +78,27 @@ class Catalogue:
         own_kinds = {b.kind for b in alert.blocks}
         extra = [self.build(b) for b in house.house_blocks if b.kind not in own_kinds]
         return own + extra
+
+    def arbiter(self, output_kind: str):
+        """The ``arbitrate`` of the first kind (catalogue order) with this ``output_kind``; the
+        default rule if none is registered."""
+        kind = next((k for k in self.kinds() if k.output_kind == output_kind), None)
+        return kind.arbitrate if kind is not None else first_live_claim_wins
+
+    def alert_gestures(self, alert: Alert, house: House) -> frozenset[str]:
+        """Every gesture some effective block of ``alert`` reacts to (for its buttons and actions)."""
+        return frozenset().union(*(b.provides_gestures for b in self.effective_blocks(alert, house)
+                                   if not isinstance(b, UnknownBlock) and not b.errors))
+
+    def iter_condition_paths(self, alert: Alert) -> Iterator[tuple[str, list[dict[str, Any]]]]:
+        """Every condition field of the alert's own blocks as (``blocks[i].<path>``, conditions),
+        so the HA layer can map its condition validation errors to the page's field paths."""
+        for index, config in enumerate(alert.blocks):
+            kind = self._kinds.get(config.kind)
+            if kind is None:
+                continue
+            for path, conditions in iter_conditions(kind.schema, config.settings):
+                yield f"blocks[{index}].{path}", conditions
 
     def parse_block(self, data: Mapping[str, Any], path: str = "") \
             -> tuple[BlockConfig, list[FieldError]]:
@@ -122,6 +150,37 @@ class Catalogue:
             blocks.append(block)
             errors.extend(block_errors)
         return Alert(alert.id, alert.name, alert.looks, tuple(blocks), alert.button), errors
+
+    def parse_house(self, data: Mapping[str, Any], known_ids: Collection[str] | None = None) \
+            -> tuple[House, list[FieldError]]:
+        """The whole house from the page or the options. Paths: ``alerts[1].blocks[0].when``,
+        ``house_blocks[0]``, ``default_snooze_minutes``. Alert ids must be unique and, when
+        ``known_ids`` is given (a reorder or a house save, which must not add alerts), known."""
+        errors: list[FieldError] = []
+        alerts = []
+        seen: set[str] = set()
+        for index, raw in enumerate(data.get("alerts") or ()):
+            path = f"alerts[{index}]"
+            if not isinstance(raw, Mapping):
+                errors.append(FieldError(path, "not an alert"))
+                continue
+            alert, alert_errors = self.parse_alert(raw)
+            errors += [FieldError(f"{path}.{e.path}", e.message) for e in alert_errors]
+            if alert.id in seen:
+                errors.append(FieldError(f"{path}.id", f"duplicate alert id {alert.id!r}"))
+            elif known_ids is not None and alert.id and alert.id not in known_ids:
+                errors.append(FieldError(f"{path}.id", f"unknown alert id {alert.id!r}"))
+            seen.add(alert.id)
+            alerts.append(alert)
+        house_blocks, block_errors = self.parse_house_blocks(data.get("house_blocks") or ())
+        errors += block_errors
+        snooze = data.get("default_snooze_minutes", DEFAULT_SNOOZE_MINUTES)
+        if isinstance(snooze, bool) or not isinstance(snooze, int) \
+                or not MIN_SNOOZE_MINUTES <= snooze <= MAX_SNOOZE_MINUTES:
+            errors.append(FieldError("default_snooze_minutes",
+                                     f"must be {MIN_SNOOZE_MINUTES}-{MAX_SNOOZE_MINUTES} minutes"))
+            snooze = DEFAULT_SNOOZE_MINUTES
+        return House(tuple(alerts), house_blocks, snooze), errors
 
     def parse_house_blocks(self, data: Sequence[Mapping[str, Any]]) \
             -> tuple[tuple[BlockConfig, ...], list[FieldError]]:
