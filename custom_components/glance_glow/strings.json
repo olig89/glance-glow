@@ -15,5 +15,85 @@
       "title": "Glance Glow leaves some lights to Room Routines",
       "description": "These lights are in a Light output of an alert, but a Room Routines room controls them: {lights}. Glance Glow never writes to a light a room controls, so the alert doesn't show on them. Take them out of the alert's Light block, or out of the room."
     }
+  },
+  "entity": {
+    "sensor": {
+      "alert": {
+        "name": "State",
+        "state": {
+          "off": "Off",
+          "scheduled": "Scheduled",
+          "running": "Running",
+          "heads_up": "Heads up",
+          "needs_you": "Needs you"
+        }
+      }
+    },
+    "button": {
+      "acknowledge": {
+        "name": "Acknowledge"
+      }
+    },
+    "select": {
+      "mode": {
+        "name": "Mode",
+        "state": {
+          "off": "Off",
+          "log_only": "Log only",
+          "live": "Live"
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "not_loaded": {
+      "message": "Glance Glow isn't running."
+    },
+    "unknown_alert": {
+      "message": "There is no Glance Glow alert {alert}."
+    },
+    "unknown_gesture": {
+      "message": "No block reacts to the gesture {gesture}."
+    }
+  },
+  "services": {
+    "press": {
+      "name": "Press",
+      "description": "Does what a press of the alert's button does in its current state. Anyone allowed to call this runs the action configured for that press.",
+      "fields": {
+        "alert": {
+          "name": "Alert",
+          "description": "The alert (its sensor, or its id)."
+        },
+        "gesture": {
+          "name": "Gesture",
+          "description": "press or long_press."
+        }
+      }
+    },
+    "acknowledge": {
+      "name": "Acknowledge",
+      "description": "Acknowledges what the alert shows, as its acknowledge button does.",
+      "fields": {
+        "alert": {
+          "name": "Alert",
+          "description": "The alert (its sensor, or its id)."
+        }
+      }
+    },
+    "snooze": {
+      "name": "Snooze",
+      "description": "Snoozes what the alert shows.",
+      "fields": {
+        "alert": {
+          "name": "Alert",
+          "description": "The alert (its sensor, or its id)."
+        },
+        "minutes": {
+          "name": "Minutes",
+          "description": "How long. Default: the alert's Snooze block, else the house's default."
+        }
+      }
+    }
   }
 }

@@ -29,11 +29,16 @@ def _config_entry_only(config: dict[str, Any]) -> dict[str, Any]:
 
 CONFIG_SCHEMA = _config_entry_only
 
+PLATFORMS = ["button", "select", "sensor"]  # Platform values, without importing HA here
+
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     from .websocket import async_register_websocket
 
     async_register_websocket(hass)
+    from .services import async_register_services
+
+    async_register_services(hass)
     return True
 
 
@@ -43,6 +48,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime = GlanceGlowRuntime(hass, entry)
     entry.runtime_data = runtime
     await runtime.async_start()
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
 
@@ -57,6 +63,8 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
     await entry.runtime_data.async_stop()
     return True
 
