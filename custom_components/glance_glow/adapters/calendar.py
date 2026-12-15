@@ -7,10 +7,15 @@ local midnight (the window moves) and whenever the calendar entity changes.
 
 A failed call, or a calendar that is unavailable or missing, keeps the block's last good events
 and says so in ``status`` (the block's ``ctx.calendar_status()``): it never clears a shown alert.
+A block that has had no successful fetch yet (since the start, or since it was added) has a status
+too, so the Calendar block holds what it showed before the restart. Each call is bounded
+(``FETCH_TIMEOUT``). Before Home Assistant has started nothing is fetched: calendars are still
+loading; the runtime calls ``async_refresh`` once it has started.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timedelta, tzinfo
@@ -19,6 +24,7 @@ from typing import Any
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import (
     CALLBACK_TYPE,
+    CoreState,
     Event,
     EventStateChangedData,
     HomeAssistant,
@@ -37,6 +43,8 @@ from ..core.model import CalendarEvent
 _LOGGER = logging.getLogger(__package__)
 
 REFRESH = timedelta(minutes=15)
+FETCH_TIMEOUT = 60  # seconds per calendar.get_events call
+NOT_FETCHED = "not fetched yet; showing what was shown before"
 
 Window = tuple[datetime, datetime]
 
@@ -105,6 +113,9 @@ class CalendarAdapter:
         for mapping in (self.events, self.status):
             for block_id in [b for b in mapping if b not in block_ids]:
                 mapping.pop(block_id)
+        for block_id in block_ids:
+            if block_id not in self.events:
+                self.status.setdefault(block_id, NOT_FETCHED)
         if self._state_unsub is not None:
             self._state_unsub()
             self._state_unsub = None
@@ -112,7 +123,8 @@ class CalendarAdapter:
         if entities:
             self._state_unsub = async_track_state_change_event(
                 self.hass, entities, self._calendar_changed)
-        await self.async_refresh()
+        if self.hass.state is CoreState.running:
+            await self.async_refresh()
 
     async def async_refresh(self, entity_ids: Iterable[str] | None = None) -> bool:
         """Fetch (only these calendars, if given). True when some block's events or status
@@ -153,11 +165,15 @@ class CalendarAdapter:
         if state.state == STATE_UNAVAILABLE:
             return None, f"{entity_id} is unavailable; showing the last events fetched"
         try:
-            response = await self.hass.services.async_call(
-                "calendar", "get_events",
-                {"entity_id": entity_id, "start_date_time": window[0].isoformat(),
-                 "end_date_time": window[1].isoformat()},
-                blocking=True, return_response=True)
+            async with asyncio.timeout(FETCH_TIMEOUT):
+                response = await self.hass.services.async_call(
+                    "calendar", "get_events",
+                    {"entity_id": entity_id, "start_date_time": window[0].isoformat(),
+                     "end_date_time": window[1].isoformat()},
+                    blocking=True, return_response=True)
+        except TimeoutError:
+            _LOGGER.warning("Fetching events of %s took over %s s", entity_id, FETCH_TIMEOUT)
+            return None, f"fetching {entity_id} timed out; showing the last events fetched"
         except Exception as err:  # noqa: BLE001 - any failure keeps the last good events
             _LOGGER.warning("Fetching events of %s failed: %s", entity_id, err)
             return None, f"fetching {entity_id} failed ({err}); showing the last events fetched"

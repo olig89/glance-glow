@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
     async_capture_events,
     async_fire_time_changed,
     async_mock_service,
@@ -31,6 +32,14 @@ from .helpers import (
     setup_entry,
     stored,
 )
+
+
+async def setup_entry_failing(hass: HomeAssistant, options: dict) -> MockConfigEntry:
+    entry = MockConfigEntry(domain=DOMAIN, title="Glance Glow", data={}, options=options)
+    entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
 
 pytestmark = pytest.mark.usefixtures("stub_runtime")
 
@@ -374,3 +383,50 @@ async def test_options_that_do_not_parse_skip_only_that_alert(hass: HomeAssistan
 
 def test_now_is_aware_and_local() -> None:
     assert runtime_module.now().tzinfo is not None
+
+
+async def test_an_evaluation_that_changes_nothing_is_not_saved(hass: HomeAssistant,
+                                                              monkeypatch) -> None:
+    entry = await setup_entry(hass, two_alerts())
+    runtime: GlanceGlowRuntime = entry.runtime_data
+    saves: list[object] = []
+    monkeypatch.setattr(runtime._store, "async_delay_save",
+                        lambda *args, **kwargs: saves.append(args))
+    await runtime.async_evaluate()
+    await runtime.async_evaluate()
+    assert saves == []
+    hass.states.async_set("input_boolean.a", "on")  # not a condition the stub reads: no change
+    await runtime.async_set_mode("a", Mode.LIVE)  # a change: saved once
+    assert len(saves) == 1
+    await runtime.async_evaluate()
+    assert len(saves) == 1
+
+
+async def test_a_failed_start_stops_what_it_started(hass: HomeAssistant, monkeypatch) -> None:
+    async def broken(self: GlanceGlowRuntime) -> None:
+        raise RuntimeError("adapter trouble")
+
+    monkeypatch.setattr(GlanceGlowRuntime, "_async_start_adapters", broken)
+    entry = await setup_entry_failing(hass, two_alerts())
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    runtime: GlanceGlowRuntime = entry.runtime_data
+    assert runtime._stopped
+    assert all(driver.stopped for driver in RecordingDriver.instances)
+    assert runtime._unsubs == []
+
+
+async def test_options_are_applied_under_the_lock(hass: HomeAssistant, monkeypatch) -> None:
+    entry = await setup_entry(hass, two_alerts())
+    runtime: GlanceGlowRuntime = entry.runtime_data
+    seen: list[bool] = []
+    real = GlanceGlowRuntime._async_update_adapters
+
+    async def update(self: GlanceGlowRuntime) -> None:
+        seen.append(self._lock.locked())
+        await real(self)
+
+    monkeypatch.setattr(GlanceGlowRuntime, "_async_update_adapters", update)
+    hass.config_entries.async_update_entry(entry, options=two_alerts("renamed"))
+    await hass.async_block_till_done()
+    assert seen == [True]
+    assert runtime.house.alert("b").name == "renamed"

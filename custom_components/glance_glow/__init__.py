@@ -52,9 +52,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     runtime = GlanceGlowRuntime(hass, entry)
     entry.runtime_data = runtime
-    await runtime.async_start()
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Before any await: an options change made meanwhile must not be missed.
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+    try:
+        await runtime.async_start()
+    except Exception:
+        # Nothing may keep running (timers, subscriptions, adapters) after a failed setup.
+        await runtime.async_stop()
+        raise
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await async_register_panel(hass)
     return True
 
