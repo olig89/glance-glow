@@ -1,4 +1,17 @@
-# Glance Glow
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/olig89/glance-glow/main/custom_components/glance_glow/brand/dark_logo.png">
+    <img alt="Glance Glow" src="https://raw.githubusercontent.com/olig89/glance-glow/main/custom_components/glance_glow/brand/logo.png" height="72">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://my.home-assistant.io/redirect/marketplace_repository/?owner=olig89&repository=glance-glow&category=integration"><img alt="Home Assistant Marketplace, custom repository" src="https://img.shields.io/badge/HA%20Marketplace-custom-41BDF5"></a>
+  <a href="https://github.com/olig89/glance-glow/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/olig89/glance-glow?color=6F7F2A"></a>
+  <img alt="Home Assistant 2026.9 or later" src="https://img.shields.io/badge/Home%20Assistant-2026.9%2B-18BCF2">
+  <a href="https://github.com/olig89/glance-glow/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/olig89/glance-glow/actions/workflows/tests.yml/badge.svg"></a>
+</p>
+
 
 A Home Assistant integration (in design, nothing to install yet): small lights around the home
 that show, at a glance, what needs doing. The bins go out tomorrow, the washing is done, the
