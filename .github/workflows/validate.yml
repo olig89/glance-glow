@@ -10,7 +10,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # The draft flag is in the group so a draft run (skipped) never cancels a ready one
+  # (opening a draft and marking it ready at once sends both events together).
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.draft }}
   cancel-in-progress: true
 
 jobs:
