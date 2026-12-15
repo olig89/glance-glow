@@ -32,12 +32,21 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Context,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    callback,
+)
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
     async_track_point_in_utc_time,
+    async_track_state_change_event,
     async_track_time_interval,
 )
 from homeassistant.helpers.storage import Store
@@ -55,6 +64,7 @@ from .const import (
     STORE_VERSION,
     TEST_SECONDS,
     alert_id_of,
+    unique_id,
 )
 from .core.catalogue import Catalogue, default_catalogue
 from .core.engine import AlertResult, Engine, EngineInput, EngineResult
@@ -163,6 +173,8 @@ class GlanceGlowRuntime:
         self._requested = False
         self._stopped = False
         self._next_run_unsub: CALLBACK_TYPE | None = None
+        self._buttons_unsub: CALLBACK_TYPE | None = None
+        self._buttons: dict[str, list[str]] = {}  # button entity -> alert ids
         self._unsubs: list[CALLBACK_TYPE] = []
         self._listeners: list[Listener] = []
         self._extra: dict[str, _AlertExtra] = {}
@@ -176,6 +188,7 @@ class GlanceGlowRuntime:
         await self._async_remove_stale_entities()
         await self._async_start_adapters()
         await self.async_evaluate()
+        self._subscribe_buttons()
         self._unsubs.append(async_track_time_interval(
             self.hass, self._backstop, timedelta(minutes=BACKSTOP_INTERVAL_MINUTES),
             name=f"{DOMAIN} backstop"))
@@ -187,6 +200,9 @@ class GlanceGlowRuntime:
                 unsub()
             self._unsubs.clear()
             self._cancel_next_run()
+            if self._buttons_unsub is not None:
+                self._buttons_unsub()
+                self._buttons_unsub = None
             await self._async_stop_adapters()
             for driver in self.drivers.values():
                 await driver.async_stop()
@@ -279,7 +295,62 @@ class GlanceGlowRuntime:
             {b.id for a in self.house.alerts for b in a.blocks}
             | {b.id for b in self.house.house_blocks})
         await self._async_update_adapters()
+        self._subscribe_buttons()
+        self._rename_devices()
         await self.async_evaluate()
+
+    def device_for(self, alert_id: str) -> dr.DeviceEntry | None:
+        """The alert's device (one per alert), if it has been created."""
+        return next((device for device in dr.async_entries_for_config_entry(
+            dr.async_get(self.hass), self.entry.entry_id)
+            if (DOMAIN, alert_id) in device.identifiers), None)
+
+    def _rename_devices(self) -> None:
+        """A renamed alert renames its device (a name the user gave it stays)."""
+        dev_reg = dr.async_get(self.hass)
+        for alert in self.house.alerts:
+            device = self.device_for(alert.id)
+            if device is not None and device.name != alert.name:
+                dev_reg.async_update_device(device.id, name=alert.name)
+
+    # --- buttons (event entities) --------------------------------------------------------------
+
+    def _subscribe_buttons(self) -> None:
+        if self._buttons_unsub is not None:
+            self._buttons_unsub()
+            self._buttons_unsub = None
+        self._buttons = {}
+        for alert in self.house.alerts:
+            if alert.button:
+                self._buttons.setdefault(alert.button, []).append(alert.id)
+        if self._buttons:
+            self._buttons_unsub = async_track_state_change_event(
+                self.hass, list(self._buttons), self._button_changed)
+
+    @callback
+    def _button_changed(self, event: Event[EventStateChangedData]) -> None:
+        """A press is a state change to a new timestamp from a known previous state: not a
+        restore (no previous state), a reconnect (from unavailable) or an attributes-only
+        change. The gesture is the new state's ``event_type``; gestures no block offers are
+        ignored."""
+        old, new = event.data["old_state"], event.data["new_state"]
+        if new is None or new.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return
+        if old is None or old.state == STATE_UNAVAILABLE or old.state == new.state:
+            return
+        gesture = new.attributes.get("event_type")
+        if not isinstance(gesture, str) or gesture not in self.catalogue.gestures():
+            _LOGGER.debug("%s: ignoring event type %r", event.data["entity_id"], gesture)
+            return
+        for alert_id in self._buttons.get(event.data["entity_id"], ()):
+            self.entry.async_create_task(
+                self.hass, self.async_press(alert_id, gesture, source=event.data["entity_id"]),
+                f"{DOMAIN} press")
+
+    def alert_gestures(self, alert_id: str) -> frozenset[str]:
+        """Every gesture some block of the alert reacts to (for its buttons and actions)."""
+        alert = self.house.alert(alert_id)
+        return self.catalogue.alert_gestures(alert, self.house) if alert else frozenset()
 
     # --- listeners -----------------------------------------------------------------------------
 
@@ -317,10 +388,39 @@ class GlanceGlowRuntime:
             return await self._async_evaluate_locked(press)
 
     async def async_press(self, alert_id: str, gesture: str,
-                          data: Mapping[str, Any] | None = None) -> EngineResult | None:
+                          data: Mapping[str, Any] | None = None,
+                          source: str | None = None) -> EngineResult | None:
         """A gesture for one alert (a button, the acknowledge entity, an action call). Decided
-        with the state at press time; the runtime change applies before any effect runs."""
-        return await self.async_evaluate(Press(alert_id, gesture, now(), dict(data or {})))
+        with the state at press time; the runtime change applies before any effect runs. A
+        press handled in a live alert flashes its lights as feedback. Logged to the logbook."""
+        result = await self.async_evaluate(Press(alert_id, gesture, now(), dict(data or {})))
+        if result is None:
+            return None
+        self._log_press(result, alert_id, gesture, source)
+        if result.press_handled and self.state.alert(alert_id).mode is Mode.LIVE:
+            self._flash(Flash(alert_id=alert_id), result)
+        return result
+
+    def _log_press(self, result: EngineResult, alert_id: str, gesture: str,
+                   source: str | None) -> None:
+        alert_result = result.alerts.get(alert_id)
+        before = alert_result.previous.state if alert_result and alert_result.previous \
+            else AlertState.OFF
+        prefix = f"{gesture} in {before.value}"
+        message = next((e.message for e in result.effects if isinstance(e, Log)
+                        and e.alert_id == alert_id and e.message.startswith(prefix)), None)
+        mode = self.state.alert(alert_id).mode
+        if mode is Mode.OFF:
+            message = f"{gesture}: the alert is off"
+        elif message is None and alert_result is not None:
+            message = f"{prefix}: done, now {alert_result.shown.state.value}"
+        elif message is None:
+            message = f"{gesture}: no such alert"
+        if mode is Mode.LOG_ONLY and "would" in message:
+            message += " (log only)"
+        if source:
+            message += f" (from {source})"
+        self._logbook(alert_id, message, "press")
 
     async def async_set_mode(self, alert_id: str, mode: Mode) -> None:
         """Change an alert's mode (runtime state: never reloads)."""
@@ -401,9 +501,17 @@ class GlanceGlowRuntime:
 
     def _logbook(self, alert_id: str, message: str, kind: str) -> None:
         alert = self.house.alert(alert_id)
-        self.hass.bus.async_fire(EVENT_LOGBOOK, {
-            "alert_id": alert_id, "name": alert.name if alert else alert_id,
-            "message": message, "kind": kind})
+        data: dict[str, Any] = {"alert_id": alert_id, "name": alert.name if alert else alert_id,
+                                "message": message, "kind": kind}
+        # The alert's sensor and device, so the line shows on them (and in the page's history).
+        entity_id = er.async_get(self.hass).async_get_entity_id(
+            "sensor", DOMAIN, unique_id(alert_id, "state"))
+        if entity_id is not None:
+            data["entity_id"] = entity_id
+        device = self.device_for(alert_id)
+        if device is not None:
+            data["device_id"] = device.id
+        self.hass.bus.async_fire(EVENT_LOGBOOK, data)
 
     def _log_result(self, result: EngineResult) -> None:
         for alert_id, alert_result in result.alerts.items():

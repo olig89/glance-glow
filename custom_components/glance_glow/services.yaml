@@ -1,0 +1,39 @@
+press:
+  fields:
+    alert:
+      required: true
+      selector:
+        entity:
+          integration: glance_glow
+          domain: sensor
+    gesture:
+      required: true
+      default: press
+      selector:
+        select:
+          options:
+            - press
+            - long_press
+          custom_value: true
+acknowledge:
+  fields:
+    alert:
+      required: true
+      selector:
+        entity:
+          integration: glance_glow
+          domain: sensor
+snooze:
+  fields:
+    alert:
+      required: true
+      selector:
+        entity:
+          integration: glance_glow
+          domain: sensor
+    minutes:
+      selector:
+        number:
+          min: 1
+          max: 1440
+          unit_of_measurement: min

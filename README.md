@@ -28,6 +28,13 @@ Part of a family of integrations by the same author:
 [Button Blueprinter](https://github.com/olig89/button-blueprinter),
 [Scene Setter](https://github.com/olig89/scene-setter).
 
+## Presses and who can make them
+
+An alert's physical button, its acknowledge button entity and the `glance_glow.press`,
+`glance_glow.acknowledge` and `glance_glow.snooze` actions all do the same thing. So anyone
+allowed to press an alert's button entity or call `glance_glow.press` (any user, a dashboard, a
+voice assistant, an automation) runs the action configured for that press.
+
 ## License
 
 MIT
