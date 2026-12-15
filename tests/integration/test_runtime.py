@@ -156,7 +156,7 @@ async def test_adding_an_alert_reloads_with_restart_rules(hass: HomeAssistant) -
 
 
 async def test_removing_an_alert_removes_its_state_device_and_entities(
-        hass: HomeAssistant, hass_storage) -> None:
+        hass: HomeAssistant, hass_storage, caplog) -> None:
     stored(hass_storage, live("a", "b"))
     entry = await setup_entry(hass, two_alerts())
     dev_reg = dr.async_get(hass)
@@ -180,6 +180,7 @@ async def test_removing_an_alert_removes_its_state_device_and_entities(
     assert ent_reg.async_get(entity.entity_id) is None
     assert dev_reg.async_get(keep.id) is not None
     assert ent_reg.async_get(kept_entity.entity_id) is not None
+    assert "async_update_device" not in caplog.text  # removed, not detached (deprecated)
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert set(hass_storage[STORE_KEY]["data"]["alerts"]) == {"a"}

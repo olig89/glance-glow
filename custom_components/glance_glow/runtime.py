@@ -302,8 +302,7 @@ class GlanceGlowRuntime:
         for device in dr.async_entries_for_config_entry(dev_reg, self.entry.entry_id):
             ids = {ident for domain, ident in device.identifiers if domain == DOMAIN}
             if ids and not ids & known:
-                dev_reg.async_update_device(device.id,
-                                            remove_config_entry_id=self.entry.entry_id)
+                dev_reg.async_remove_device(device.id)  # an alert's device is ours alone
         ent_reg = er.async_get(self.hass)
         for entity in er.async_entries_for_config_entry(ent_reg, self.entry.entry_id):
             if alert_id_of(entity.unique_id) not in known:
