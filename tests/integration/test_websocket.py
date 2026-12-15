@@ -191,7 +191,7 @@ async def test_catalogue_lists_every_registered_kind(hass: HomeAssistant, entry,
 
 
 async def test_catalogue_of_the_shipped_kinds(hass: HomeAssistant, hass_ws_client) -> None:
-    """Without a test catalogue: every kind in core/blocks/ (whatever is merged)."""
+    """Without a test catalogue: every listed kind in core/blocks/ (whatever is merged)."""
     from custom_components.glance_glow.core.catalogue import discover_kinds
 
     entry = MockConfigEntry(domain=DOMAIN, options={})
@@ -199,7 +199,7 @@ async def test_catalogue_of_the_shipped_kinds(hass: HomeAssistant, hass_ws_clien
     assert await hass.config_entries.async_setup(entry.entry_id)
     client = await hass_ws_client(hass)
     result = await _ok(client, type=f"{DOMAIN}/catalogue")
-    assert {k["kind"] for k in result["kinds"]} == {k.kind for k in discover_kinds()}
+    assert {k["kind"] for k in result["kinds"]} == {k.kind for k in discover_kinds() if k.listed}
 
 
 async def test_look_capabilities_from_the_outputs_lights(hass: HomeAssistant, entry, hass_ws_client) -> None:

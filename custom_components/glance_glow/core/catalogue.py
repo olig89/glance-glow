@@ -227,8 +227,8 @@ class Catalogue:
     # --- for the page ----------------------------------------------------------------------------
 
     def listing(self) -> list[dict[str, Any]]:
-        """Every kind for the page: stages, scope, title, description (with translation keys),
-        gestures and the ``ha-form`` schema."""
+        """Every listed kind for the page: stages, scope, title, description (with translation
+        keys), gestures and the ``ha-form`` schema."""
         return [{
             "kind": k.kind,
             "stages": [s.value for s in STAGE_ORDER if s in k.stages],
@@ -241,7 +241,7 @@ class Catalogue:
             "house": k.house,
             "output_kind": k.output_kind,
             "schema": to_ha_form(k.schema),
-        } for k in self.kinds()]
+        } for k in self.kinds() if k.listed]
 
     def gestures(self) -> frozenset[str]:
         """Every gesture some kind reacts to (the HA layer builds buttons and actions from this)."""
