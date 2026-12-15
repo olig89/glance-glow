@@ -266,7 +266,7 @@ class RoomRoutines:
 
     @property
     def available(self) -> bool:
-        """Room Routines is loaded and offers holds (0.18.0 or later)."""
+        """Room Routines is loaded and offers holds (0.18.1 or later)."""
         return _has_holds(self.hass)
 
     @property
@@ -437,7 +437,7 @@ class RoomRoutines:
             data["effect"] = effect
         async with self._lock:
             if not self.available:
-                return HoldResult(Outcome.UNAVAILABLE, "Room Routines 0.18.0 or later isn't loaded")
+                return HoldResult(Outcome.UNAVAILABLE, "Room Routines 0.18.1 or later isn't loaded")
             try:
                 async with asyncio.timeout(CALL_TIMEOUT):
                     response = await self.hass.services.async_call(
@@ -466,7 +466,7 @@ class RoomRoutines:
         """End the source's hold (its lights go back). An unknown source is not an error."""
         async with self._lock:
             if not self.available:
-                return HoldResult(Outcome.UNAVAILABLE, "Room Routines 0.18.0 or later isn't loaded")
+                return HoldResult(Outcome.UNAVAILABLE, "Room Routines 0.18.1 or later isn't loaded")
             return await _async_end(self.hass, source)
 
 

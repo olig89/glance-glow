@@ -408,7 +408,7 @@ class RoomRoutinesDriver(OutputDriver):
         delete_stale_issues(self.hass, (f"{ISSUE_NEEDED}_", f"{ISSUE_NOT_HOLDABLE}_"), keep)
 
     def _update_needed(self, alert_ids: set[str]) -> None:
-        """One issue per alert while Room Routines (0.18.0 or later) isn't there to hold its
+        """One issue per alert while Room Routines (0.18.1 or later) isn't there to hold its
         lights."""
         for alert_id in self._needed - alert_ids:
             ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_NEEDED}_{alert_id}")

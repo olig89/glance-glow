@@ -20,8 +20,8 @@
       "description": "The alert's Room Routines light block names lights Room Routines can't hold: {lights}. A light must be in a Room Routines room, and not only power a room's lights. Take them out of the block, or add them to a room; the alert shows on its other lights meanwhile."
     },
     "room_routines_needed": {
-      "title": "{alert} needs Room Routines 0.18.0 or later",
-      "description": "The alert has a Room Routines light block, but Room Routines 0.18.0 or later isn't loaded, so nothing shows on those lights (Glance Glow never switches a room light itself). Install or update Room Routines; the alert shows on them once it's back."
+      "title": "{alert} needs Room Routines 0.18.1 or later",
+      "description": "The alert has a Room Routines light block, but Room Routines 0.18.1 or later isn't loaded, so nothing shows on those lights (Glance Glow never switches a room light itself). Install or update Room Routines; the alert shows on them once it's back."
     }
   },
   "entity": {

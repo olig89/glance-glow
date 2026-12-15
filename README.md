@@ -79,7 +79,7 @@ The catalogue:
 - **Run an action:** a press in a state runs Home Assistant actions (a script, a button press).
 - **Light:** shows the alert on lights Glance Glow owns; each light's resting level and attention
   are house settings (see below).
-- **Room Routines light:** shows the alert on room lights through Room Routines (0.18.0 or later);
+- **Room Routines light:** shows the alert on room lights through Room Routines (0.18.1 or later);
   see [Room Routines](#room-routines).
 
 ### If this, and this, then that
@@ -190,7 +190,7 @@ pressing. Only admins can see and change alerts on the page; other users see the
 
 Glance Glow never writes to a light that a [Room Routines](https://github.com/olig89/room-routines)
 room controls: no light ever has two writers. To show an alert on room lights, use the **Room
-Routines light** block (needs **Room Routines 0.18.0 or later**). Glance Glow asks; Room Routines
+Routines light** block (needs **Room Routines 0.18.1 or later**). Glance Glow asks; Room Routines
 holds the lights like one of its own *Inform* lights:
 
 - **In any room mode** (off and log only included), on top of everything else in the room: a
@@ -219,11 +219,11 @@ Checks, so nothing is written twice:
 
 - **Saving** refuses a Light block with a room's light (power circuits included), and a Room
   Routines light block with a light no room can hold. The block's light picker offers only the
-  lights Room Routines can hold; without Room Routines 0.18.0 it offers none and says so.
+  lights Room Routines can hold; without Room Routines 0.18.1 it offers none and says so.
 - **At run time** a Light block never sends to a room's light (a light added to a room after
   saving), with a repair issue; a Room Routines light block leaves out a light Room Routines can't
   hold, with a repair issue per alert.
-- **Without Room Routines 0.18.0** (missing, older, or not loaded) the block sends nothing, the
+- **Without Room Routines 0.18.1** (missing, older, or not loaded) the block sends nothing, the
   alert's state doesn't change, and a repair issue per alert says what's needed. It shows again
   once Room Routines is back.
 
@@ -249,7 +249,7 @@ if Room Routines isn't running then, end them on Room Routines' page (each room'
 - Home Assistant 2026.9 or later.
 - The logbook and recorder for the page's history.
 - Lights Home Assistant can colour.
-- For room lights: [Room Routines](https://github.com/olig89/room-routines) 0.18.0 or later.
+- For room lights: [Room Routines](https://github.com/olig89/room-routines) 0.18.1 or later.
 
 ## Design
 

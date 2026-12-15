@@ -2,7 +2,7 @@
 writer.
 
 Glance Glow never writes a light a Room Routines room controls. This block asks Room Routines
-(0.18.0 or later) to hold them instead: the HA layer's driver sends each alert's lights as one
+(0.18.1 or later) to hold them instead: the HA layer's driver sends each alert's lights as one
 hold, which Room Routines shows like one of its own Informs (in any room mode, never overwritten
 by a routine, motion or a blend) and hands back when the alert shows nothing.
 
@@ -57,7 +57,7 @@ class RoomRoutinesLight(BlockKind):
     output_kind = OUTPUT_KIND
     order = 20
     title = "Room Routines light"
-    description = ("Shows the alert on room lights through Room Routines (0.18.0 or later), "
+    description = ("Shows the alert on room lights through Room Routines (0.18.1 or later), "
                    "which holds them like its own Informs and hands them back when there is "
                    "nothing to show.")
     schema = (

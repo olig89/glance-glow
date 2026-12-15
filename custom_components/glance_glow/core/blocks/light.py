@@ -23,9 +23,10 @@ snooze ends, not after a restart (the driver primes its cache then). A Test has 
 feedback is not a token: the HA layer gives it itself, once it knows the press was handled in a
 live alert.
 
-**The old per-block scale** (0.1's *Brightness scale*) stays in stored settings, so a downgrade
-keeps it, but is no longer edited: ``migrate_scales`` turns it into the lights' resting levels
-when the house is loaded, and a light with a ``House.lights`` entry ignores it.
+**The old per-block scale** (0.1's *Brightness scale*) is no longer edited, but saving keeps it in
+the stored settings: ``migrate_scales`` turns it into the lights' resting levels when the house
+is loaded, and a light with a ``House.lights`` entry ignores it. Going back to 0.1 shows that old
+scale again, not a resting level set since.
 """
 
 from __future__ import annotations
