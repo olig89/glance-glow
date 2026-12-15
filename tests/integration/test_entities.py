@@ -16,7 +16,7 @@ from custom_components.glance_glow.const import DOMAIN, EVENT_LOGBOOK
 from custom_components.glance_glow.core.model import Mode
 from custom_components.glance_glow.core.state import AlertRuntime, RuntimeState
 from custom_components.glance_glow.logbook import async_describe_events
-from custom_components.glance_glow.runtime import GlanceGlowRuntime
+from custom_components.glance_glow.runtime import GlanceGlowRuntime, gesture_for
 
 from .helpers import RecordingDriver, block, cond, house, setup_entry, stored
 
@@ -263,3 +263,36 @@ async def test_logbook_lines(hass: HomeAssistant, hass_storage, started) -> None
     line = described[EVENT_LOGBOOK](Event(EVENT_LOGBOOK, state_line.data))
     assert line == {"name": "Dishwasher", "message": "Needs you (Finished)",
                     "entity_id": "sensor.dishwasher"}
+
+
+def test_raw_button_event_types_map_to_one_gesture_each() -> None:
+    hue = ["initial_press", "repeat", "short_release", "long_press", "long_release"]
+    assert [gesture_for(t, hue) for t in hue] == [None, None, "press", "long_press", None]
+    simple = ["initial_press", "repeat"]
+    assert [gesture_for(t, simple) for t in simple] == ["press", "long_press"]
+    releases = ["short_release", "long_release"]
+    assert [gesture_for(t, releases) for t in releases] == ["press", "long_press"]
+    assert gesture_for("press", ["press", "long_press"]) == "press"
+    # Without event_types: the exact names and the release events only.
+    assert [gesture_for(t, None) for t in (*hue, "press")] == \
+        [None, None, "press", "long_press", "long_press", "press"]
+    assert gesture_for("double_press", hue) == "double_press"  # passed on; no block offers it
+    assert gesture_for(None, hue) is None
+
+
+async def test_a_raw_short_release_is_a_press(hass: HomeAssistant, hass_storage,
+                                              started) -> None:
+    mode(hass_storage, Mode.LIVE)
+    types = {"event_types": ["initial_press", "short_release", "long_press", "long_release"]}
+    hass.states.async_set(BUTTON, "2026-12-15T08:00:00.000+00:00",
+                          {"event_type": "short_release", **types})
+    entry = await setup_entry(hass, dishwasher())
+    events = async_capture_events(hass, EVENT_LOGBOOK)
+    hass.states.async_set(BUTTON, "2026-12-15T09:00:00.000+00:00",
+                          {"event_type": "initial_press", **types})
+    hass.states.async_set(BUTTON, "2026-12-15T09:00:00.300+00:00",
+                          {"event_type": "short_release", **types})
+    await hass.async_block_till_done()
+    presses = [e.data["message"] for e in events if e.data["kind"] == "press"]
+    assert len(presses) == 1 and presses[0].startswith("press in Needs you")
+    assert entry.runtime_data.view("dish").shown.state.value == "off"  # acknowledged

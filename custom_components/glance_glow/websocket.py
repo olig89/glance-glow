@@ -8,17 +8,20 @@ The entry's options hold the house as ``House.to_dict()`` (alerts in order, hous
 default snooze). Saving writes the options and sends ``SIGNAL_UPDATE``; the runtime applies them
 (without a reload, except to add or remove an alert). Validation is ``core``'s (the catalogue's
 ``parse_alert`` / ``parse_house_blocks``, errors with field paths such as
-``blocks[2].kinds[1].pattern``) plus Home Assistant's own condition validation. A save that
+``blocks[2].kinds[1].pattern``) plus Home Assistant's own condition and action validation
+(``blocks[3].action``). A save that
 doesn't validate answers ``{"ok": false, "errors": [{"path", "message"}]}`` and writes nothing.
 
 What only the running house knows (each alert's state and mode, Test, the runtime's block
 errors) comes from the runtime (``entry.runtime_data``). While the entry isn't loaded, the
-snapshot says ``"running": false`` and ``set_mode`` / ``test`` answer ``not_available``.
+snapshot says ``"running": false`` and ``set_mode`` / ``test`` answer ``not_available``
+("Glance Glow isn't running").
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 from typing import Any
@@ -53,12 +56,19 @@ from .core.model import (
 )
 from .core.schema import ENTITY, OBJECTS, FieldError, Schema, iter_conditions, normalise_look
 from .core.starting_points import starting_points
+from .effects import async_action_errors
 from .runtime import GlanceGlowRuntime
+
+_LOGGER = logging.getLogger(__package__)
 
 CATALOGUE_KEY = f"{DOMAIN}_catalogue"
 UPDATE_DELAY = 0.5  # seconds: changes within this are sent as one snapshot
 HISTORY_DEFAULT_HOURS = 24
 HISTORY_MAX_HOURS = 24 * 7
+HISTORY_MAX_ROWS = 2000
+# The runtime may log an alert's first line just before its device and entities are created.
+HISTORY_CREATED_MARGIN = timedelta(minutes=1)
+NOT_RUNNING = "Glance Glow isn't running"
 
 
 def async_register_websocket(hass: HomeAssistant) -> None:
@@ -402,6 +412,7 @@ async def ws_save_alert(hass: HomeAssistant, connection: websocket_api.ActiveCon
     if not errors:
         # Home Assistant's own validation (core only checks the shape).
         errors = await async_alert_condition_errors(hass, cat, alert)
+        errors += await async_action_errors(hass, cat, alert.blocks)
     if errors:
         _invalid(connection, msg, errors)
         return
@@ -506,6 +517,7 @@ async def ws_save_house(hass: HomeAssistant, connection: websocket_api.ActiveCon
                                  f"must be {MIN_SNOOZE_MINUTES}-{MAX_SNOOZE_MINUTES} minutes"))
     if not errors:
         errors = await _house_block_condition_errors(hass, cat, blocks)
+        errors += await async_action_errors(hass, cat, blocks, "house_blocks")
     if errors:
         _invalid(connection, msg, errors)
         return
@@ -522,8 +534,8 @@ async def ws_save_house(hass: HomeAssistant, connection: websocket_api.ActiveCon
 
 
 def _not_available(connection: websocket_api.ActiveConnection, msg: dict[str, Any],
-                   what: str) -> None:
-    connection.send_error(msg["id"], "not_available", f"{what} isn't available in this version yet")
+                   message: str = NOT_RUNNING) -> None:
+    connection.send_error(msg["id"], "not_available", message)
 
 
 @websocket_api.websocket_command({
@@ -547,7 +559,7 @@ async def ws_set_mode(hass: HomeAssistant, connection: websocket_api.ActiveConne
         return
     runtime = _runtime(entry)
     if runtime is None:
-        _not_available(connection, msg, "Changing the mode while Glance Glow isn't running")
+        _not_available(connection, msg)
         return
     try:
         await runtime.async_set_mode(msg["alert_id"], Mode(msg["mode"]))
@@ -587,7 +599,7 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
             return
     runtime = _runtime(entry)
     if runtime is None:
-        _not_available(connection, msg, "Test while Glance Glow isn't running")
+        _not_available(connection, msg)
         return
     try:
         test = await runtime.async_test(msg["alert_id"], AlertState(msg["state"]), looks)
@@ -601,16 +613,19 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
 
 
 def _alert_entities(hass: HomeAssistant, entry: ConfigEntry,
-                    alert_id: str) -> tuple[str | None, list[str]]:
-    """The alert's device (one per alert) and its entities."""
+                    alert_id: str) -> tuple[str | None, list[str], datetime | None]:
+    """The alert's device (one per alert), its entities, and when the oldest of them was
+    created (None if unknown)."""
     runtime = _runtime(entry)
     device = runtime.device_for(alert_id) if runtime is not None else next(
         (d for d in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
          if (DOMAIN, alert_id) in d.identifiers), None)
     if device is None:
-        return None, []
+        return None, [], None
     entities = er.async_entries_for_device(er.async_get(hass), device.id)
-    return device.id, [e.entity_id for e in entities]
+    created = [c for c in (getattr(item, "created_at", None) for item in (device, *entities))
+               if isinstance(c, datetime)]
+    return device.id, [e.entity_id for e in entities], min(created) if created else None
 
 
 def _alert_log_events(hass: HomeAssistant, alert_id: str, start: datetime,
@@ -629,10 +644,13 @@ def _alert_log_events(hass: HomeAssistant, alert_id: str, start: datetime,
         .where(EventTypes.event_type == EVENT_LOGBOOK)
         .where(Events.time_fired_ts >= start.timestamp())
         .where(Events.time_fired_ts < end.timestamp())
+        .order_by(Events.time_fired_ts.desc())
     )
     out = []
     with session_scope(hass=hass, read_only=True) as session:
         for fired, shared in session.execute(stmt):
+            if len(out) >= HISTORY_MAX_ROWS:
+                break
             try:
                 data = json.loads(shared or "{}")
             except ValueError:
@@ -654,7 +672,10 @@ def _alert_log_events(hass: HomeAssistant, alert_id: str, start: datetime,
 async def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
                      msg: dict[str, Any]) -> None:
     """Recent logbook entries of one alert, newest first: the runtime's lines (state changes
-    with their reason, presses, actions, block errors) and its entities' own entries."""
+    with their reason, presses, actions, block errors) and its entities' own entries; at most
+    ``HISTORY_MAX_ROWS``. Never older than the alert's oldest current entity or device, so a
+    removed alert's entity id taken over by a new one doesn't bring the old one's lines. A
+    failure to read answers ``not_available``."""
     try:
         entry = _need_entry(hass)
         house = _need_house(entry)
@@ -665,19 +686,30 @@ async def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnec
         _refused(connection, msg, _Refused("unknown_alert", "That alert no longer exists"))
         return
     if "logbook" not in hass.config.components or "recorder" not in hass.config.components:
-        _not_available(connection, msg, "History (it needs the logbook)")
+        _not_available(connection, msg, "History needs the logbook")
         return
+    try:
+        entries = await _async_history(hass, entry, msg["alert_id"], msg["hours"])
+    except Exception as err:  # noqa: BLE001 - the page says so; the rest of it keeps working
+        _LOGGER.warning("Reading the history of %s failed: %s", msg["alert_id"], err)
+        _not_available(connection, msg, f"History can't be read right now ({err})")
+        return
+    connection.send_result(msg["id"], {"entries": entries})
 
+
+async def _async_history(hass: HomeAssistant, entry: ConfigEntry, alert_id: str,
+                         hours: int) -> list[dict[str, Any]]:
     from homeassistant.components.logbook.helpers import async_determine_event_types
     from homeassistant.components.logbook.processor import EventProcessor
     from homeassistant.components.recorder import get_instance
 
     end = dt_util.utcnow()
-    start = end - timedelta(hours=msg["hours"])
+    start = end - timedelta(hours=hours)
+    device_id, entity_ids, created = _alert_entities(hass, entry, alert_id)
+    if created is not None and created - HISTORY_CREATED_MARGIN > start:
+        start = created - HISTORY_CREATED_MARGIN
     recorder = get_instance(hass)
-    entries = await recorder.async_add_executor_job(
-        _alert_log_events, hass, msg["alert_id"], start, end)
-    device_id, entity_ids = _alert_entities(hass, entry, msg["alert_id"])
+    entries = await recorder.async_add_executor_job(_alert_log_events, hass, alert_id, start, end)
     if device_id is not None:
         processor = EventProcessor(
             hass, async_determine_event_types(hass, entity_ids, [device_id]),
@@ -687,4 +719,4 @@ async def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnec
             if (round(row.get("when", 0), 3), row.get("message")) not in seen:
                 entries.append(row)
     entries.sort(key=lambda e: e.get("when") or 0, reverse=True)
-    connection.send_result(msg["id"], {"entries": entries})
+    return entries[:HISTORY_MAX_ROWS]

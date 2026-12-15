@@ -49,6 +49,10 @@ time, duration, color, action, condition, look, objects). The sidebar page draws
 Assistant's `ha-form`, so a new block needs no page code. Checks the schema can't express go in
 `validate(settings)`, returning `FieldError`s with paths like `kinds[1].pattern`.
 
+Condition and action fields are validated by Home Assistant itself when the page saves
+(`cv.CONDITIONS_SCHEMA` / `cv.SCRIPT_SCHEMA` and their `async_validate_*` helpers), with errors on
+the field's path; `iter_conditions` / `iter_actions` find them in any schema.
+
 A condition field holds a list of Home Assistant conditions. Read its answer with
 `ctx.condition("when")`: `.value` is True, False or None (unknown). **Unknown never counts as a
 change.** The default `needs()` already asks the HA layer for every condition field.

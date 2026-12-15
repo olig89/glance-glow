@@ -47,7 +47,7 @@ const ERRORS = {
   unknown_alert: "That alert no longer exists. The page has been refreshed.",
   invalid_order: "The list of alerts changed meanwhile. Try again.",
   unreadable: "The stored settings can't be read, so nothing is saved over them.",
-  not_available: "Not available in this version yet.",
+  not_available: "Glance Glow isn't running.",
   unauthorized: "Only an administrator can change this.",
 };
 const EDITOR_HELP =
@@ -410,7 +410,7 @@ class GlanceGlowPanel extends Base {
       const result = await this._hass.callWS({ type: "glance_glow/history", alert_id: id });
       this._history[id] = { entries: result.entries };
     } catch (err) {
-      this._history[id] = { error: err.code === "not_available" ? "History needs the logbook." : err.message || String(err) };
+      this._history[id] = { error: err.message || String(err) };
     }
     if (this._open === id && !this._editing()) this._render();
   }

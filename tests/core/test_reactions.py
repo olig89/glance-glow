@@ -375,3 +375,10 @@ def test_gestures_for_the_ha_layer() -> None:
         GESTURE_PRESS, GESTURE_LONG_PRESS, GESTURE_ACKNOWLEDGE, GESTURE_SNOOZE}
     plain = dishwasher().alerts[0]
     assert CATALOGUE.alert_gestures(plain, dishwasher()) == frozenset()
+
+
+def test_templates_are_refused_in_keys_too() -> None:
+    keyed = [{"action": "notify.notify", "data": {"{{ 'message' }}": "hi"}}]
+    assert [e.path for e in RunAnAction.parse_settings({"action": keyed})[1]] == ["action"]
+    nested = [{"action": "notify.notify", "data": {"a": [{"{% if x %}": 1}]}}]
+    assert [e.path for e in RunAnAction.parse_settings({"action": nested})[1]] == ["action"]
