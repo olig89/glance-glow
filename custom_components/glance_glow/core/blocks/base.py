@@ -208,6 +208,7 @@ class BlockKind:
     output_kind: ClassVar[str | None] = None  # outputs: which arbitration its claims go to
     order: ClassVar[int] = 100  # position in the catalogue's list, within a stage
     example: ClassVar[dict[str, Any] | None] = None  # valid settings for tests (else generated)
+    listed: ClassVar[bool] = True  # offered on the page (False: built and run, not offered)
 
     def __init__(self, block_id: str, settings: Mapping[str, Any]) -> None:
         self.id = block_id

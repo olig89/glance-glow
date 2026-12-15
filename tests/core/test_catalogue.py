@@ -6,7 +6,12 @@ import pytest
 from custom_components.glance_glow.core.blocks.base import BlockKind, Scope, Stage, UnknownBlock
 from custom_components.glance_glow.core.catalogue import Catalogue, default_catalogue, discover_kinds
 from custom_components.glance_glow.core.model import Alert, BlockConfig, House
-from custom_components.glance_glow.core.schema import DRAWABLE_SELECTORS, check_schema, selectors_used
+from custom_components.glance_glow.core.schema import (
+    DRAWABLE_SELECTORS,
+    check_schema,
+    selectors_used,
+    to_ha_form,
+)
 
 from .stubs import STUB_KINDS, StubAcknowledge, StubCalendar, StubInput, StubLight, StubNight
 
@@ -63,7 +68,7 @@ def test_every_kind(kind: type[BlockKind]) -> None:
     """Every registered kind: a valid schema the page can draw, example settings that validate
     and round-trip through a stored block."""
     assert check_schema(kind.schema) == []
-    assert selectors_used(Catalogue([kind]).listing()[0]["schema"]) <= DRAWABLE_SELECTORS
+    assert selectors_used(to_ha_form(kind.schema)) <= DRAWABLE_SELECTORS
     if Stage.MODIFIER in kind.stages:
         assert isinstance(kind.scope, Scope)
     settings, errors = kind.parse_settings(kind.example_settings())

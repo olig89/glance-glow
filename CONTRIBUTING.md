@@ -38,6 +38,7 @@ Other class attributes, when they apply:
 | `runs_last` | whole-alert modifiers that must see everything else's result (Night) |
 | `output_kind` | outputs: which arbitration its claims go to (`light`) |
 | `example` | valid settings for the catalogue-wide test, when the generated ones aren't (a `validate` that needs more) |
+| `listed` | False keeps the kind off the page's catalogue (a stored one still builds and runs): for an output whose driver hasn't landed yet |
 
 A block can have several stages: Acknowledge is a per-proposal modifier *and* a reaction, one
 instance with one slice.
