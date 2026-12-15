@@ -187,7 +187,7 @@ async def test_catalogue_lists_every_registered_kind(hass: HomeAssistant, entry,
     from custom_components.glance_glow.core.starting_points import starting_points
 
     assert result["starting_points"] == starting_points()
-    assert len(result["starting_points"]) == 4
+    assert len(result["starting_points"]) == 5
     assert all("id" not in b for p in result["starting_points"] for b in p["blocks"])
 
 

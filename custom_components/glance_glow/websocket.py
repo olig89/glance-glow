@@ -38,9 +38,13 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from .adapters.conditions import async_alert_condition_errors, async_validation_error
+from .adapters.room_routines import RoomRoutines
 from .const import DOMAIN, EVENT_LOGBOOK, SIGNAL_UPDATE, VERSION
 from .core.blocks.base import Stage, UnknownBlock
+from .core.blocks.light import KIND as LIGHT_KIND
 from .core.blocks.light import light_targets, migrate_scales
+from .core.blocks.room_routines_light import KIND as ROOM_LIGHT_KIND
+from .core.blocks.room_routines_light import room_light_targets
 from .core.catalogue import (
     MAX_SNOOZE_MINUTES,
     MIN_SNOOZE_MINUTES,
@@ -62,7 +66,15 @@ from .core.model import (
     Shown,
     new_id,
 )
-from .core.schema import ENTITY, OBJECTS, FieldError, Schema, iter_conditions, normalise_look
+from .core.schema import (
+    ENTITY,
+    OBJECTS,
+    FieldError,
+    Schema,
+    iter_conditions,
+    normalise_look,
+    to_ha_form,
+)
 from .core.starting_points import starting_points
 from .effects import async_action_errors
 from .runtime import GlanceGlowRuntime
@@ -233,8 +245,10 @@ def snapshot(hass: HomeAssistant, admin: bool) -> dict[str, Any]:
             "blocks": _block_status(cat, house.house_blocks),
             "default_snooze_minutes": house.default_snooze_minutes,
             "lights": {light: s.to_dict() for light, s in house.lights.items()},
-            # Every light an alert's Light block uses, in house order (the Lights list).
-            "light_targets": light_targets(house),
+            # Every light an alert's Light or Room Routines light block uses, in house order
+            # (the Lights list).
+            "light_targets": list(dict.fromkeys([*light_targets(house),
+                                                 *room_light_targets(house)])),
         }
     return out
 
@@ -277,15 +291,85 @@ def ws_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConnection
 # ---- the catalogue ---------------------------------------------------------------------------
 
 
+async def _async_room_routines(hass: HomeAssistant, entry: ConfigEntry | None) -> RoomRoutines:
+    """Room Routines' rooms, read now: the runtime's link (its cache refreshed), or a one-off
+    one while the entry isn't loaded. A failed read keeps the last known rooms."""
+    runtime = _runtime(entry) if entry is not None else None
+    rr = runtime.room_routines if runtime is not None else RoomRoutines(hass)
+    await rr.async_refresh()
+    return rr
+
+
+NEEDS_ROOM_ROUTINES = "Needs Room Routines 0.18.0 or later"
+
+
+def _room_routines_ready(rr: RoomRoutines) -> str | None:
+    """Why no room light can be picked or saved now, or None."""
+    if not rr.available:
+        return f"{NEEDS_ROOM_ROUTINES}: none is loaded"
+    if not rr.answered:
+        return "Room Routines hasn't listed its rooms (is it set up?)"
+    return None
+
+
+def _with_room_lights(listing: list[dict[str, Any]], cat: Catalogue,
+                      rr: RoomRoutines) -> list[dict[str, Any]]:
+    """The Room Routines light block's light picker offers only lights Room Routines can hold
+    (none, saying why, without it). Filled on a copy of its schema: the catalogue is shared."""
+    kind = cat.get(ROOM_LIGHT_KIND)
+    if kind is None:
+        return listing
+    why = _room_routines_ready(rr)
+    holdable = tuple(sorted(rr.holdable())) if why is None else ()
+    schema = tuple(
+        replace(fld, include_entities=holdable,
+                description=f"{why}: no light can be picked." if why else fld.description)
+        if fld.type == ENTITY and fld.name == "lights" else fld
+        for fld in kind.schema)
+    for item in listing:
+        if item["kind"] == ROOM_LIGHT_KIND:
+            item["schema"] = to_ha_form(schema)
+    return listing
+
+
+def _room_light_errors(alert: Alert, rr: RoomRoutines) -> list[FieldError]:
+    """A Room Routines light block's lights must each be holdable; a Light block's must be in
+    no Room Routines room (power circuits included)."""
+    errors: list[FieldError] = []
+    room_lights = rr.room_lights()
+    for index, block in enumerate(alert.blocks):
+        lights = [x for x in block.settings.get("lights") or () if isinstance(x, str)]
+        if block.kind == ROOM_LIGHT_KIND:
+            if (why := _room_routines_ready(rr)) is not None:
+                errors.append(FieldError(f"blocks[{index}]", why))
+                continue
+            holdable = rr.holdable()
+            if missing := [x for x in lights if x not in holdable]:
+                errors.append(FieldError(
+                    f"blocks[{index}].lights",
+                    f"Room Routines can't hold {', '.join(missing)}: pick lights in a Room "
+                    "Routines room (not one that only powers a room's lights)"))
+        elif block.kind == LIGHT_KIND:
+            if guarded := [x for x in lights if x in room_lights]:
+                errors.append(FieldError(
+                    f"blocks[{index}].lights",
+                    f"A Room Routines room controls {', '.join(guarded)}: use a Room Routines "
+                    "light block for it"))
+    return errors
+
+
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/catalogue"})
 @websocket_api.require_admin
-@callback
-def ws_catalogue(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
-                 msg: dict[str, Any]) -> None:
-    """Every block kind (stages, scope, title, description, gestures, its ``ha-form`` schema),
-    the states, the default looks and the starting points."""
+@websocket_api.async_response
+async def ws_catalogue(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
+                       msg: dict[str, Any]) -> None:
+    """Every block kind (stages, scope, title, description, gestures, its ``ha-form`` schema;
+    the Room Routines light block's picker limited to the lights Room Routines can hold), the
+    states, the default looks and the starting points."""
+    cat = catalogue(hass)
+    rr = await _async_room_routines(hass, _entry(hass))
     connection.send_result(msg["id"], {
-        "kinds": catalogue(hass).listing(),
+        "kinds": _with_room_lights(cat.listing(), cat, rr),
         "states": [state.value for state in AlertState],
         "modes": [mode.value for mode in Mode],
         "new_alert_mode": NEW_ALERT_MODE.value,
@@ -437,6 +521,8 @@ async def ws_save_alert(hass: HomeAssistant, connection: websocket_api.ActiveCon
         # Home Assistant's own validation (core only checks the shape).
         errors = await async_alert_condition_errors(hass, cat, alert)
         errors += await async_action_errors(hass, cat, alert.blocks)
+        # Room lights go through Room Routines, never through a Light block.
+        errors += _room_light_errors(alert, await _async_room_routines(hass, entry))
     if errors:
         _invalid(connection, msg, errors)
         return

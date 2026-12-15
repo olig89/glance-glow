@@ -51,8 +51,8 @@ def test_fresh_ids_each_time() -> None:
 
 def test_listing_for_the_page() -> None:
     listing = starting_points()
-    assert [p["id"] for p in listing] == ["appliance_finished", "appliance_status",
-                                          "calendar_day", "chore_due"]
+    assert [p["id"] for p in listing] == ["appliance_finished", "appliance_finished_room_light",
+                                          "appliance_status", "calendar_day", "chore_due"]
     assert all(p["title"] and p["description"] and p["blocks"] for p in listing)
     assert all("id" not in b for p in listing for b in p["blocks"])
     assert get("nope") is None

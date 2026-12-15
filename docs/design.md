@@ -84,7 +84,7 @@ removing a block, and a new kind of behaviour is one new block:
 | Input | proposes a state (several inputs: the most urgent wins) | Entity state, Latch, Calendar |
 | Modifier | lowers, hides or holds the state | Only when, Acknowledge, Snooze, Timeout, Night |
 | Reaction | a gesture in a state → something to do | Acknowledge, Snooze, Run an action |
-| Output | shows the final state somewhere | Light (later: Room Routines light, phone notification) |
+| Output | shows the final state somewhere | Light, Room Routines light (later: phone notification) |
 
 The five states and the look per state are fixed: a shared vocabulary is what lets any block
 combine with any other.
@@ -96,8 +96,8 @@ condition editor, so anything Home Assistant knows can take part. Inputs and *On
 gives "don't know", which never counts as a change.
 
 Each block declares its settings as a schema of HA selectors, so the page draws its editor with no
-code per block. **Starting points** (Appliance finished, Appliance status, Calendar day, Chore
-due) are ready-made stacks to begin from.
+code per block. **Starting points** (Appliance finished, Appliance finished on a room
+light, Appliance status, Calendar day, Chore due) are ready-made stacks to begin from.
 
 ## Outputs, and who owns a light
 
@@ -105,25 +105,50 @@ due) are ready-made stacks to begin from.
   and owns them. If two alerts want the same light, the first in the list wins. When a light comes
   back after being unavailable (a power cut, a reflash), its current look is sent again.
 - **Lights a [Room Routines](https://github.com/olig89/room-routines) room controls**: Glance Glow
-  never writes to them. It hands them to Room Routines, which holds them as it holds its own
-  *Inform* lights: on top of everything else in the room, shown with the room off, and given back
-  to the room's routine (or to how they were) when the alert ends. No light ever has two writers.
-  Without Room Routines installed, every light is written directly.
+  never writes to them. The **Room Routines light** block hands them to Room Routines (0.18.0 or
+  later), which holds them as it holds its own *Inform* lights: shown in any room mode (off
+  included), never overwritten by a routine, motion or a blend, and given back to the room's
+  routine (or to how they were) when the alert shows nothing. No light ever has two writers: the
+  Light block refuses room lights (power circuits included) when saving and at run time, with a
+  repair issue; the Room Routines light block takes only lights a room can hold.
 
 **Night**: a quiet window (a time range, or an on/off entity) in which every indicator light dims
 to a low level; *needs you* still shows, dimmed.
 
 ### The link with Room Routines
 
-Room Routines gets a small public API for holds that come from elsewhere, built on its existing
+Room Routines 0.18.0 has a small public API for holds that come from elsewhere, built on its
 Inform layer:
 
-- `room_routines.inform_start`: a source id, the lights, a look per light, flash, effect;
-- `room_routines.inform_end`: the source id.
+- `room_routines.inform_start`: a source, a name, a look per light, flash, effect; the same
+  source again replaces the hold, an unchanged repeat does nothing, and a light in no room (or a
+  power circuit) refuses the whole call;
+- `room_routines.inform_end`: the source;
+- `room_routines.get_rooms`: every room's lights and the lights it can hold, and the holds; the
+  event `room_routines_rooms_changed` says when to read it again.
 
-An external hold behaves like one of the room's own Informs, survives a restart, and is drawn on
-the Timeline. The room's own Informs keep priority unless the room's page orders them otherwise.
-Glance Glow calls these on every state change for the lights of an alert that belong to a room.
+An external hold behaves like one of the room's own Informs, survives restarts on both sides, and
+is drawn on the Timeline. The room's own Informs keep priority unless the room ranks holds higher.
+
+As built in Glance Glow (`adapters/room_routines.py`, `drivers/room_routines.py`):
+
+- **One hold per alert** (`glance_glow.<alert id>`, named after the alert; a Test uses it too),
+  with only the lights that alert won: Glance Glow arbitrates among its own alerts (first in the
+  list wins, per light), Room Routines among its Informs and other integrations.
+- **Every evaluation re-sends** each wanted hold (a no-op when unchanged), so a hold ended on Room
+  Routines' page comes back; holds that start or grow go first, then shrinks, then ends, so a light
+  moving between alerts never falls back to the room in between.
+- **One look per light** (the first of the alert's looks: no alternation), scaled by the light's
+  resting level and capped at night. The effect goes with the hold when every light offers it.
+- **Attention**: *flash* is Room Routines' flash when the hold starts or changes; *brighten* is
+  two replaces (bright, then resting). Nothing plays after a restart; press feedback isn't sent to
+  room lights.
+- **Showing nothing hands the light back** (a smaller hold, or `inform_end`); `on: false` is never
+  sent.
+- Room Routines' rooms are cached and never cleared (a reload keeps the last answer). After a
+  start, and whenever Room Routines changes, holds of Glance Glow's that nothing wants (a deleted
+  alert) are ended. Without Room Routines 0.18.0 nothing is sent and each alert has a repair issue;
+  a reload leaves holds in place, disabling or removing the integration ends them.
 
 Status lights that have no lifecycle (a "muted" light during a call) stay Room Routines Informs.
 The test for what belongs here: *does it need to be acknowledged, remembered or acted on?*
@@ -169,7 +194,6 @@ Plus: modes, acknowledge entities and actions, night dimming, and the sidebar pa
 
 ## Later
 
-- The Room Routines link (needs a Room Routines release).
 - Phone notifications as an output per state, so an alert's light and its notification are one
   thing, and acknowledging either clears both.
 - More sources: a number past a threshold (soil moisture, a water level, CO₂), "unavailable for N
