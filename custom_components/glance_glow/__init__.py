@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .const import DOMAIN
+from .const import DOMAIN, STORE_KEY, STORE_VERSION
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -38,8 +38,31 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    from .runtime import GlanceGlowRuntime
+
+    runtime = GlanceGlowRuntime(hass, entry)
+    entry.runtime_data = runtime
+    await runtime.async_start()
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Options changed (the page saved): apply in place; reload only to add or remove an alert."""
+    runtime = entry.runtime_data
+    if runtime.needs_reload(entry.options):
+        hass.config_entries.async_schedule_reload(entry.entry_id)
+    else:
+        await runtime.async_apply_options(entry.options)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    await entry.runtime_data.async_stop()
     return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """The integration is removed: its runtime state goes with it."""
+    from homeassistant.helpers.storage import Store
+
+    await Store(hass, STORE_VERSION, STORE_KEY).async_remove()
