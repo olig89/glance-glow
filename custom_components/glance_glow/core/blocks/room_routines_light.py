@@ -21,7 +21,7 @@ Room Routines' own Informs and other integrations it is Room Routines'.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, ClassVar
 
@@ -32,6 +32,7 @@ from ..model import (
     NO_LIGHT_SETTINGS,
     Claim,
     Claims,
+    House,
     LightSettings,
     LookSet,
     Shown,
@@ -104,3 +105,15 @@ class RoomRoutinesLight(BlockKind):
         """As the Light block's. Room Routines takes one effect per hold: the driver sends it only
         when every light of the hold offers it."""
         return Light.look_capabilities(settings, states)
+
+
+def room_light_targets(house: House) -> list[str]:
+    """Every light some alert's Room Routines light block names (house alert order, then block
+    order, then the block's order), without repeats."""
+    found: dict[str, None] = {}
+    for alert in house.alerts:
+        for block in alert.blocks:
+            lights = block.settings.get("lights") if block.kind == KIND else None
+            if isinstance(lights, Sequence) and not isinstance(lights, str):
+                found.update(dict.fromkeys(x for x in lights if isinstance(x, str)))
+    return list(found)

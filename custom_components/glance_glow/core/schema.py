@@ -101,6 +101,9 @@ class Field:
     default: Any = None
     multiple: bool = False  # entity, select
     domains: tuple[str, ...] = ()  # entity
+    # entity: only these may be picked (None: any; empty: none). Filled per request by the HA
+    # layer on a copy of the schema (the Room Routines light block's holdable lights).
+    include_entities: tuple[str, ...] | None = None
     options: tuple[Option, ...] = ()  # select
     custom_value: bool = False  # select: free text allowed
     minimum: float | None = None  # number
@@ -500,6 +503,8 @@ def selector_for(fld: Field) -> dict[str, Any]:
             config: dict[str, Any] = {"multiple": fld.multiple}
             if fld.domains:
                 config["domain"] = list(fld.domains)
+            if fld.include_entities is not None:
+                config["include_entities"] = list(fld.include_entities)
             return {"entity": config}
         case "state":
             return {"state": {}}
