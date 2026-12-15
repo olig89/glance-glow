@@ -1,0 +1,503 @@
+"""The Home Assistant runtime: one per config entry (``entry.runtime_data``).
+
+It builds the house from the entry's options, keeps ``RuntimeState`` in a ``Store``, runs the
+engine (on changes, at the engine's next-run time, and every 15 minutes as a backstop), hands the
+decisions to the output drivers, carries out effects, and tells listeners (entities, the page)
+what changed.
+
+Order at start: restore the stored runtime state, build the house, start the adapters (so the
+first evaluation has answers), then the first evaluation with ``restart`` (catch-up, no flashes).
+
+Options changes don't reload: the house is rebuilt in place, keeping runtime state and the
+drivers' last-sent looks. Only adding or removing an alert reloads the entry (its entities and
+device come or go); the evaluation after that reload follows the restart rules.
+
+Public API for the rest of the integration (entities, actions, websocket):
+
+- ``house``, ``catalogue``, ``state`` (the ``RuntimeState``), ``view(alert_id)`` → ``AlertView``;
+- ``async_add_listener(callback)``: ``callback(changed_alert_ids)`` after every evaluation;
+- ``async_request_evaluation()``; ``async_press(alert_id, gesture, data)``;
+  ``async_set_mode(alert_id, mode)``; ``async_test(alert_id, state, looks)``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import (
+    async_track_point_in_utc_time,
+    async_track_time_interval,
+)
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    BACKSTOP_INTERVAL_MINUTES,
+    DOMAIN,
+    EVENT_LOGBOOK,
+    SAVE_DELAY,
+    STORE_KEY,
+    STORE_VERSION,
+    TEST_SECONDS,
+    alert_id_of,
+)
+from .core.catalogue import Catalogue, default_catalogue
+from .core.engine import AlertResult, Engine, EngineInput, EngineResult
+from .core.model import (
+    Alert,
+    AlertState,
+    BlockConfig,
+    CalendarEvent,
+    ConditionAnswer,
+    Flash,
+    House,
+    Log,
+    LookSet,
+    Mode,
+    Press,
+    RunAction,
+    Shown,
+    TestOverride,
+)
+from .core.state import RuntimeState
+from .drivers import OutputDriver, driver_classes
+from .effects import ActionRunner, describe_actions
+
+_LOGGER = logging.getLogger(__package__)
+
+Listener = Callable[[frozenset[str]], None]
+
+
+def now() -> datetime:
+    """The one clock of the HA layer (frozen in tests): aware, in Home Assistant's time zone."""
+    return dt_util.now()
+
+
+def house_from_options(options: Mapping[str, Any]) -> House:
+    """The house as stored in the entry's options. Settings stay as stored: the catalogue
+    validates each block when it builds it (a block that no longer validates is reported and
+    skipped, never a failed setup). An alert that doesn't parse at all is skipped and logged."""
+    alerts: list[Alert] = []
+    for raw in options.get("alerts") or ():
+        try:
+            alerts.append(Alert.from_dict(raw))
+        except Exception:  # noqa: BLE001 - one bad alert must not stop the others
+            _LOGGER.error("Skipping an alert that can't be read: %s", raw, exc_info=True)
+    blocks: list[BlockConfig] = []
+    for raw in options.get("house_blocks") or ():
+        try:
+            blocks.append(BlockConfig.from_dict(raw))
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("Skipping a house block that can't be read: %s", raw, exc_info=True)
+    snooze = House().default_snooze_minutes
+    try:
+        snooze = int(options.get("default_snooze_minutes", snooze))
+    except (TypeError, ValueError):
+        _LOGGER.error("Ignoring an unreadable default snooze length")
+    return House(tuple(alerts), tuple(blocks), snooze)
+
+
+@dataclass(frozen=True)
+class AlertView:
+    """What entities and the page show for one alert."""
+
+    alert: Alert
+    mode: Mode
+    shown: Shown
+    errors: tuple[str, ...] = ()  # block errors (and conditions that no longer validate)
+    notes: tuple[str, ...] = ()
+    last_action_error: str | None = None
+    held: bool = False
+
+
+@dataclass
+class _AlertExtra:
+    last_action_error: str | None = None
+    logged_errors: set[str] = field(default_factory=set)
+
+
+class GlanceGlowRuntime:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry,
+                 catalogue: Catalogue | None = None,
+                 drivers: Mapping[str, type[OutputDriver]] | None = None) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.catalogue = catalogue or default_catalogue()
+        self.engine = Engine(self.catalogue)
+        self.house = house_from_options(entry.options)
+        self.state = RuntimeState()
+        self.results: dict[str, AlertResult] = {}
+        self.drivers: dict[str, OutputDriver] = {
+            kind: cls(hass) for kind, cls in (drivers if drivers is not None
+                                              else driver_classes()).items()}
+        self.actions = ActionRunner(hass)
+        # Inputs from Home Assistant. The adapters (GG-07b) fill these in.
+        self.conditions: dict[str, ConditionAnswer] = {}
+        self.calendars: dict[str, tuple[CalendarEvent, ...]] = {}
+        self.calendar_status: dict[str, str] = {}
+        self.adapter_errors: dict[str, tuple[str, ...]] = {}  # alert id -> problems
+        self.tests: dict[str, TestOverride] = {}
+        self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY)
+        self._can_save = True
+        self._restart = True  # the first evaluation after a start
+        self._lock = asyncio.Lock()
+        self._requested = False
+        self._stopped = False
+        self._next_run_unsub: CALLBACK_TYPE | None = None
+        self._unsubs: list[CALLBACK_TYPE] = []
+        self._listeners: list[Listener] = []
+        self._extra: dict[str, _AlertExtra] = {}
+        self._views: dict[str, AlertView] = {}
+
+    # --- start and stop ------------------------------------------------------------------------
+
+    async def async_start(self) -> None:
+        await self._async_restore()
+        self._prune_runtime()
+        await self._async_remove_stale_entities()
+        await self._async_start_adapters()
+        await self.async_evaluate()
+        self._unsubs.append(async_track_time_interval(
+            self.hass, self._backstop, timedelta(minutes=BACKSTOP_INTERVAL_MINUTES),
+            name=f"{DOMAIN} backstop"))
+
+    async def async_stop(self) -> None:
+        async with self._lock:
+            self._stopped = True
+            for unsub in self._unsubs:
+                unsub()
+            self._unsubs.clear()
+            self._cancel_next_run()
+            await self._async_stop_adapters()
+            for driver in self.drivers.values():
+                await driver.async_stop()
+            await self.actions.async_stop()
+            if self._can_save and self.state.writable:
+                await self._store.async_save(self.state.to_dict())
+
+    async def _async_restore(self) -> None:
+        try:
+            stored = await self._store.async_load()
+        except Exception:  # noqa: BLE001 - a broken store must not fail setup
+            _LOGGER.error("Stored runtime state can't be read; starting fresh", exc_info=True)
+            return
+        try:
+            self.state = RuntimeState.from_dict(stored)
+        except Exception:  # noqa: BLE001
+            _LOGGER.error("Stored runtime state can't be used; running from memory and leaving "
+                          "it untouched", exc_info=True)
+            self._can_save = False
+            return
+        if not self.state.writable:
+            _LOGGER.warning("Runtime state was written by a newer version of Glance Glow; "
+                            "running from memory and leaving it untouched")
+
+    def _prune_runtime(self) -> None:
+        """Removing an alert removes its runtime state (block slices go with their blocks: the
+        engine keeps only slices of blocks that exist)."""
+        known = {alert.id for alert in self.house.alerts}
+        for alert_id in [a for a in self.state.alerts if a not in known]:
+            self.state = self.state.without_alert(alert_id)
+        self._extra = {k: v for k, v in self._extra.items() if k in known}
+        self.tests = {k: v for k, v in self.tests.items() if k in known}
+
+    async def _async_remove_stale_entities(self) -> None:
+        """Devices and entities of alerts that no longer exist."""
+        known = {alert.id for alert in self.house.alerts}
+        dev_reg = dr.async_get(self.hass)
+        for device in dr.async_entries_for_config_entry(dev_reg, self.entry.entry_id):
+            ids = {ident for domain, ident in device.identifiers if domain == DOMAIN}
+            if ids and not ids & known:
+                dev_reg.async_update_device(device.id,
+                                            remove_config_entry_id=self.entry.entry_id)
+        ent_reg = er.async_get(self.hass)
+        for entity in er.async_entries_for_config_entry(ent_reg, self.entry.entry_id):
+            if alert_id_of(entity.unique_id) not in known:
+                ent_reg.async_remove(entity.entity_id)
+
+    async def _async_start_adapters(self) -> None:
+        """Subscribe to what the house needs (conditions, calendars) and get first answers."""
+
+    async def _async_stop_adapters(self) -> None:
+        pass
+
+    async def _async_update_adapters(self) -> None:
+        """The house changed: subscribe to what it needs now."""
+
+    # --- options -------------------------------------------------------------------------------
+
+    def needs_reload(self, options: Mapping[str, Any]) -> bool:
+        """Adding or removing an alert reloads (its entities and device come or go)."""
+        new_ids = {a.id for a in house_from_options(options).alerts}
+        return new_ids != {a.id for a in self.house.alerts}
+
+    async def async_apply_options(self, options: Mapping[str, Any]) -> None:
+        """Rebuild the house in place: runtime state and the drivers' caches are kept."""
+        self.house = house_from_options(options)
+        self._prune_runtime()
+        await self.actions.async_prune(
+            {b.id for a in self.house.alerts for b in a.blocks}
+            | {b.id for b in self.house.house_blocks})
+        await self._async_update_adapters()
+        await self.async_evaluate()
+
+    # --- listeners -----------------------------------------------------------------------------
+
+    @callback
+    def async_add_listener(self, listener: Listener) -> CALLBACK_TYPE:
+        self._listeners.append(listener)
+
+        @callback
+        def remove() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return remove
+
+    def view(self, alert_id: str) -> AlertView | None:
+        return self._views.get(alert_id)
+
+    # --- evaluating ----------------------------------------------------------------------------
+
+    @callback
+    def async_request_evaluation(self) -> None:
+        """Evaluate soon. Requests that arrive before it starts share one evaluation."""
+        if self._requested or self._stopped:
+            return
+        self._requested = True
+        # Not eager: requests made in the same pass of the event loop share the evaluation.
+        self.entry.async_create_task(self.hass, self.async_evaluate(),
+                                     f"{DOMAIN} evaluation", eager_start=False)
+
+    async def async_evaluate(self, press: Press | None = None) -> EngineResult | None:
+        if self._stopped:
+            return None
+        async with self._lock:
+            self._requested = False
+            return await self._async_evaluate_locked(press)
+
+    async def async_press(self, alert_id: str, gesture: str,
+                          data: Mapping[str, Any] | None = None) -> EngineResult | None:
+        """A gesture for one alert (a button, the acknowledge entity, an action call). Decided
+        with the state at press time; the runtime change applies before any effect runs."""
+        return await self.async_evaluate(Press(alert_id, gesture, now(), dict(data or {})))
+
+    async def async_set_mode(self, alert_id: str, mode: Mode) -> None:
+        """Change an alert's mode (runtime state: never reloads)."""
+        if self.house.alert(alert_id) is None:
+            raise KeyError(alert_id)
+        async with self._lock:
+            self.state = self.state.with_mode(alert_id, mode)
+            await self._async_evaluate_locked(None)
+
+    async def async_test(self, alert_id: str, state: AlertState,
+                         looks: LookSet | None = None) -> TestOverride:
+        """The page's Test: show ``state`` on the alert's outputs for ten seconds, in any mode.
+        A newer Test replaces an older one."""
+        if self.house.alert(alert_id) is None:
+            raise KeyError(alert_id)
+        test = TestOverride(state, now() + timedelta(seconds=TEST_SECONDS),
+                            secrets.token_hex(4), looks)
+        async with self._lock:
+            self.tests[alert_id] = test
+            await self._async_evaluate_locked(None)
+        return test
+
+    async def _async_evaluate_locked(self, press: Press | None) -> EngineResult | None:
+        if self._stopped:
+            return None
+        at = now()
+        self.tests = {k: t for k, t in self.tests.items() if t.expires_at > at}
+        restart = self._restart
+        inp = EngineInput(
+            now=at, tz=dt_util.get_default_time_zone(), runtime=self.state,
+            conditions=dict(self.conditions), calendars=dict(self.calendars),
+            calendar_status=dict(self.calendar_status), press=press, tests=dict(self.tests),
+            restart=restart)
+        try:
+            result = self.engine.evaluate(self.house, inp)
+        except Exception:  # noqa: BLE001 - the engine catches block failures; this is a bug
+            _LOGGER.exception("Evaluation failed")
+            self._schedule_next_run(at + timedelta(minutes=1))
+            return None
+        self._restart = False
+        self.state = result.runtime
+        self.results = dict(result.alerts)
+        await self._async_apply_decisions(result)
+        self._save()
+        self._log_result(result)
+        self._run_effects(result)
+        self._schedule_next_run(result.next_run)
+        self._notify()
+        return result
+
+    async def _async_apply_decisions(self, result: EngineResult) -> None:
+        for kind, decision in result.decisions.items():
+            driver = self.drivers.get(kind)
+            if driver is None:
+                continue
+            lit = self.state.lit_targets(kind)
+            try:
+                new_lit = await driver.async_apply(decision, lit, result.restart)
+            except Exception:  # noqa: BLE001 - a driver bug must not stop the runtime
+                _LOGGER.exception("The %s driver failed", kind)
+                continue
+            if set(new_lit) != set(lit):
+                self.state = self.state.with_lit(kind, tuple(new_lit))
+
+    def _save(self) -> None:
+        if self._can_save and self.state.writable:
+            self._store.async_delay_save(self._data_to_save, SAVE_DELAY)
+
+    def _data_to_save(self) -> dict[str, Any]:
+        return self.state.to_dict()
+
+    # --- effects, logging, the logbook ---------------------------------------------------------
+
+    def _extra_for(self, alert_id: str) -> _AlertExtra:
+        return self._extra.setdefault(alert_id, _AlertExtra())
+
+    def _logbook(self, alert_id: str, message: str, kind: str) -> None:
+        alert = self.house.alert(alert_id)
+        self.hass.bus.async_fire(EVENT_LOGBOOK, {
+            "alert_id": alert_id, "name": alert.name if alert else alert_id,
+            "message": message, "kind": kind})
+
+    def _log_result(self, result: EngineResult) -> None:
+        for alert_id, alert_result in result.alerts.items():
+            previous = alert_result.previous
+            shown = alert_result.shown
+            if previous is None or previous.state is not shown.state:
+                if previous is not None or shown.state is not AlertState.OFF:
+                    message = f"{shown.state.value}" + (f": {shown.reason}" if shown.reason else "")
+                    self._logbook(alert_id, message, "state")
+            extra = self._extra_for(alert_id)
+            current = {e.describe() for e in alert_result.errors}
+            current |= set(self.adapter_errors.get(alert_id, ()))
+            for message in sorted(current - extra.logged_errors):
+                _LOGGER.error("Alert %s: %s", alert_id, message)
+                self._logbook(alert_id, message, "error")
+            extra.logged_errors = current
+
+    def _run_effects(self, result: EngineResult) -> None:
+        for effect in result.effects:
+            if isinstance(effect, RunAction):
+                self._run_action(effect)
+            elif isinstance(effect, Flash):
+                self._flash(effect, result)
+            elif isinstance(effect, Log):
+                self._log_effect(effect)
+            else:
+                _LOGGER.debug("Ignoring an effect this version can't carry out: %s", effect)
+
+    def _log_effect(self, effect: Log) -> None:
+        if effect.level == "error":
+            return  # block errors: logged once each by _log_result
+        level = logging.getLevelName(effect.level.upper())
+        if not isinstance(level, int):
+            level = logging.INFO
+        _LOGGER.log(level, "Alert %s: %s%s", effect.alert_id,
+                    "(log only) " if effect.dry_run and level >= logging.INFO else "",
+                    effect.message)
+
+    def _run_action(self, effect: RunAction) -> None:
+        what = describe_actions(effect.actions)
+        if effect.dry_run:
+            _LOGGER.info("Alert %s: would run %s (log only)", effect.alert_id, what)
+            self._logbook(effect.alert_id, f"would run {what}", "action")
+            return
+        alert = self.house.alert(effect.alert_id)
+        name = f"{alert.name if alert else effect.alert_id} ({effect.block_id})"
+        self.entry.async_create_task(
+            self.hass, self._async_run_action(effect, name, what), f"{DOMAIN} action")
+
+    async def _async_run_action(self, effect: RunAction, name: str, what: str) -> None:
+        try:
+            await self.actions.async_run(effect.block_id, effect.actions, name,
+                                         Context())
+        except Exception as err:  # noqa: BLE001 - an action error is recorded, never raised
+            message = f"{what} failed: {err or type(err).__name__}"
+            _LOGGER.warning("Alert %s: %s", effect.alert_id, message)
+            self._logbook(effect.alert_id, message, "action")
+            self._extra_for(effect.alert_id).last_action_error = message
+        else:
+            self._logbook(effect.alert_id, f"ran {what}", "action")
+            self._extra_for(effect.alert_id).last_action_error = None
+        self._notify()
+
+    def _flash(self, effect: Flash, result: EngineResult) -> None:
+        if effect.dry_run:
+            return
+        alert_result = result.alerts.get(effect.alert_id)
+        if alert_result is None:
+            return
+        by_kind: dict[str, list[str]] = {}
+        for claim in alert_result.claims:
+            by_kind.setdefault(claim.output_kind, []).append(claim.target)
+        for kind, targets in by_kind.items():
+            driver = self.drivers.get(kind)
+            if driver is not None:
+                self.entry.async_create_task(self.hass, driver.async_flash(targets),
+                                             f"{DOMAIN} flash")
+
+    # --- notifying -----------------------------------------------------------------------------
+
+    def _notify(self) -> None:
+        changed: set[str] = set()
+        views: dict[str, AlertView] = {}
+        for alert in self.house.alerts:
+            result = self.results.get(alert.id)
+            if result is None:
+                continue
+            extra = self._extra_for(alert.id)
+            view = AlertView(
+                alert=alert, mode=self.state.alert(alert.id).mode, shown=result.shown,
+                errors=tuple(e.describe() for e in result.errors)
+                + self.adapter_errors.get(alert.id, ()),
+                notes=result.notes, last_action_error=extra.last_action_error, held=result.held)
+            views[alert.id] = view
+            if self._views.get(alert.id) != view:
+                changed.add(alert.id)
+        self._views = views
+        if not changed:
+            return
+        frozen = frozenset(changed)
+        for listener in list(self._listeners):
+            try:
+                listener(frozen)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("A Glance Glow listener failed")
+
+    # --- timers --------------------------------------------------------------------------------
+
+    def _cancel_next_run(self) -> None:
+        if self._next_run_unsub is not None:
+            self._next_run_unsub()
+            self._next_run_unsub = None
+
+    def _schedule_next_run(self, when: datetime | None) -> None:
+        self._cancel_next_run()
+        if when is None or self._stopped:
+            return
+        self._next_run_unsub = async_track_point_in_utc_time(
+            self.hass, self._at_next_run, dt_util.as_utc(when))
+
+    @callback
+    def _at_next_run(self, _now: datetime) -> None:
+        self._next_run_unsub = None
+        self.async_request_evaluation()
+
+    @callback
+    def _backstop(self, _now: datetime) -> None:
+        self.async_request_evaluation()
+
