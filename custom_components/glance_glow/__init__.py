@@ -31,6 +31,9 @@ CONFIG_SCHEMA = _config_entry_only
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    from .websocket import async_register_websocket
+
+    async_register_websocket(hass)
     return True
 
 
