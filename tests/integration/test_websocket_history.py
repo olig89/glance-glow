@@ -24,6 +24,7 @@ async def test_history_lists_the_alerts_logbook_entries(
     from homeassistant.components.recorder.util import get_instance
     from homeassistant.helpers import device_registry as dr, entity_registry as er
 
+    hass.config.components.add("frontend")  # logbook depends on it; CI has no hass_frontend
     assert await async_setup_component(hass, "logbook", {})
     device = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id, identifiers={(DOMAIN, "washer_abc123")}, name="Washer")
