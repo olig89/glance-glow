@@ -13,7 +13,11 @@
   "issues": {
     "room_routines_lights": {
       "title": "Glance Glow leaves some lights to Room Routines",
-      "description": "These lights are in a Light output of an alert, but a Room Routines room controls them: {lights}. Glance Glow never writes to a light a room controls, so the alert doesn't show on them. Take them out of the alert's Light block, or out of the room."
+      "description": "These lights are in a Light output of an alert, but a Room Routines room controls them: {lights}. Glance Glow never writes to a light a room controls, so the alert doesn't show on them. Move them to a Room Routines light block (Room Routines then shows the alert on them), or take them out of the room."
+    },
+    "room_routines_not_holdable": {
+      "title": "{alert} can't show on some room lights",
+      "description": "The alert's Room Routines light block names lights Room Routines can't hold: {lights}. A light must be in a Room Routines room, and not only power a room's lights. Take them out of the block, or add them to a room; the alert shows on its other lights meanwhile."
     }
   },
   "entity": {

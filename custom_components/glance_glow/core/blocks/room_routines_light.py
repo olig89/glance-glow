@@ -55,8 +55,6 @@ class RoomRoutinesLight(BlockKind):
     stages = frozenset({Stage.OUTPUT})
     output_kind = OUTPUT_KIND
     order = 20
-    # Not offered on the page until its driver is registered (GG-22a).
-    listed: ClassVar[bool] = False
     title = "Room Routines light"
     description = ("Shows the alert on room lights through Room Routines (0.18.0 or later), "
                    "which holds them like its own Informs and hands them back when there is "

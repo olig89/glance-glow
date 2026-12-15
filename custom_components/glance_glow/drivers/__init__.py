@@ -36,6 +36,8 @@ class OutputDriver:
         # Set by the runtime: each light's own settings (``House.lights``), for press feedback
         # and Try.
         self.house_lights: Callable[[], Mapping[str, LightSettings]] = dict
+        # Set by the runtime: an alert's name (Room Routines shows it on its page and logbook).
+        self.alert_name: Callable[[str], str] = lambda alert_id: alert_id
 
     def attach(self, room_routines: RoomRoutines) -> None:
         """Set by the runtime before the first apply (tests may attach their own)."""
@@ -68,5 +70,7 @@ class OutputDriver:
 def driver_classes() -> dict[str, type[OutputDriver]]:
     """The drivers this version has, by output kind."""
     from .light import LightDriver
+    from .room_routines import RoomRoutinesDriver
 
-    return {LightDriver.output_kind: LightDriver}
+    return {LightDriver.output_kind: LightDriver,
+            RoomRoutinesDriver.output_kind: RoomRoutinesDriver}
