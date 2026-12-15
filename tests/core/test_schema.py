@@ -12,6 +12,7 @@ from custom_components.glance_glow.core.schema import (
     ENTITY,
     FIELD_TYPES,
     LOOK,
+    LOOK_FIELDS,
     NUMBER,
     OBJECTS,
     SELECT,
@@ -26,6 +27,7 @@ from custom_components.glance_glow.core.schema import (
     iter_conditions,
     normalise,
     normalise_duration,
+    normalise_look,
     normalise_time,
     selectors_used,
     to_ha_form,
@@ -90,7 +92,8 @@ def test_stored_values() -> None:
     assert settings["color"] == [255, 0, 10]
     assert settings["do"] == [{"action": "script.turn_on", "target": {"entity_id": "script.example"}}]
     assert settings["when"] == [{"condition": "template", "value_template": "{{ true }}"}]
-    assert settings["look"] == {"color": [0, 255, 0], "brightness": 100, "effect": None, "flash": False}
+    assert settings["look"] == {"color": [0, 255, 0], "brightness": 100, "effect": None,
+                                "attention": "none", "flash": False}
     assert settings["kinds"] == [{"pattern": "Paper"}]
 
 
@@ -214,3 +217,32 @@ def test_an_empty_list_is_a_value_not_a_missing_key() -> None:
 def test_a_required_list_left_empty_is_still_required() -> None:
     _, errors = normalise((Field("lights", ENTITY, multiple=True, required=True),), {"lights": []})
     assert [e.message for e in errors] == ["required"]
+
+
+# --- GG-26a1: attention on looks -------------------------------------------------------------
+
+
+def test_normalise_look_keeps_attention_and_writes_flash() -> None:
+    assert normalise_look({"color": [1, 2, 3], "attention": "brighten"}) == {
+        "color": [1, 2, 3], "brightness": 100, "effect": None, "attention": "brighten",
+        "flash": False}
+    assert normalise_look({"color": [1, 2, 3], "attention": "flash"})["flash"] is True
+    assert normalise_look({"color": [1, 2, 3], "attention": "default"})["attention"] == "default"
+    # A look from 0.1 (or an old page): the flash flag says flash or none.
+    assert normalise_look({"color": [1, 2, 3], "flash": True})["attention"] == "flash"
+    assert normalise_look({"color": [1, 2, 3], "flash": False})["attention"] == "none"
+    assert normalise_look({"color": [1, 2, 3]})["attention"] == "none"
+
+
+@pytest.mark.parametrize("bad", [{"attention": "sparkle"}, {"attention": 1}, {"flash": "yes"}])
+def test_normalise_look_refuses_a_bad_attention(bad) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        normalise_look({"color": [1, 2, 3], **bad})
+
+
+def test_the_look_editor_offers_the_four_attentions() -> None:
+    names = [f.name for f in LOOK_FIELDS]
+    assert "flash" not in names
+    attention = next(f for f in LOOK_FIELDS if f.name == "attention")
+    assert [o.value for o in attention.options] == ["default", "none", "flash", "brighten"]
+    assert attention.default == "none"

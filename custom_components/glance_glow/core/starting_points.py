@@ -72,7 +72,7 @@ STARTING_POINTS: tuple[StartingPoint, ...] = (
                     "is switched off. A press acknowledges.",
         name="Washing machine",
         looks={"needs_you": {"color": [0, 200, 80], "brightness": 80, "effect": "Pulse",
-                             "flash": True}},
+                             "attention": "flash"}},
         blocks=(
             {"kind": "latch", "settings": {
                 "set": [_state(OPERATION, "Finished")],

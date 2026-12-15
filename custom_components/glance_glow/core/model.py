@@ -67,14 +67,37 @@ GESTURE_SNOOZE = "snooze"
 # --- looks -------------------------------------------------------------------------------------
 
 
+# Attention: how a look draws the eye when its state starts. ``default`` is the light's own
+# setting (``House.lights``); a light with no setting uses ``none``.
+ATTENTION_NONE = "none"
+ATTENTION_FLASH = "flash"
+ATTENTION_BRIGHTEN = "brighten"
+ATTENTION_DEFAULT = "default"
+ATTENTIONS = (ATTENTION_DEFAULT, ATTENTION_NONE, ATTENTION_FLASH, ATTENTION_BRIGHTEN)
+LIGHT_ATTENTIONS = (ATTENTION_NONE, ATTENTION_FLASH, ATTENTION_BRIGHTEN)  # a light's own
+
+
+def attention_from(data: Mapping[str, Any]) -> str:
+    """A stored look's attention: ``attention`` when it is one this version knows, else the old
+    ``flash`` flag (``true`` → flash, ``false`` or missing → none)."""
+    attention = data.get("attention")
+    if isinstance(attention, str) and attention in ATTENTIONS:
+        return attention
+    return ATTENTION_FLASH if data.get("flash") is True else ATTENTION_NONE
+
+
 @dataclass(frozen=True)
 class Look:
-    """How a state shows on a light: colour, brightness (1-100 %), an effect, a flash on start."""
+    """How a state shows on a light: colour, brightness (1-100 %), an effect, and the attention
+    when its state starts (none, flash, brighten, or the light's default).
+
+    Stored with ``attention`` and, for versions before 0.2, ``flash`` (true only for ``flash``),
+    so a downgrade still flashes what flashed."""
 
     color: tuple[int, int, int]
     brightness: int = 100
     effect: str | None = None
-    flash: bool = False
+    attention: str = ATTENTION_NONE
 
     def capped(self, cap: int | None) -> Look:
         if cap is None or self.brightness <= cap:
@@ -86,13 +109,14 @@ class Look:
 
     def to_dict(self) -> dict[str, Any]:
         return {"color": list(self.color), "brightness": self.brightness,
-                "effect": self.effect, "flash": self.flash}
+                "effect": self.effect, "attention": self.attention,
+                "flash": self.attention == ATTENTION_FLASH}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Look:
         r, g, b = (int(c) for c in data["color"])
         return cls(color=(r, g, b), brightness=int(data.get("brightness", 100)),
-                   effect=data.get("effect") or None, flash=bool(data.get("flash", False)))
+                   effect=data.get("effect") or None, attention=attention_from(data))
 
 
 DEFAULT_PERIOD = 3.0  # seconds per look when a LookSet alternates

@@ -32,7 +32,7 @@ def run(house: House, runtime: RuntimeState | None = None, now: datetime = T0, *
 def two_alerts() -> House:
     """Two alerts on one light; the first also has its own second light."""
     return House(alerts=(
-        Alert("first", "First", looks={AlertState.RUNNING: Look((0, 0, 255), 40, flash=True)},
+        Alert("first", "First", looks={AlertState.RUNNING: Look((0, 0, 255), 40, attention="flash")},
               blocks=(block("in1", "stub_input", when=RUNNING, state="running"),
                       block("l1", "light", lights=[L1, L2]))),
         Alert("second", "Second", blocks=(block("in2", "stub_input", when=FINISHED),
@@ -54,7 +54,7 @@ def test_the_first_alert_in_the_list_wins_and_releases_to_the_next() -> None:
     result = run(house, conditions=BOTH)
     decision = result.decisions["light"]
     assert decision[L1].alert_id == "first" and decision[L2].alert_id == "first"
-    assert decision[L1].looks.looks == (Look((0, 0, 255), 40, flash=True),)
+    assert decision[L1].looks.looks == (Look((0, 0, 255), 40, attention="flash"),)
     released = run(house, result.runtime.with_lit("light", [L1, L2]), conditions=ONLY_SECOND)
     decision = released.decisions["light"]
     assert decision[L1].alert_id == "second"
@@ -124,11 +124,11 @@ def test_a_hidden_alert_claims_its_lights_with_nothing() -> None:
 def test_a_test_overrides_a_live_alert_and_gives_the_light_back() -> None:
     house = two_alerts()
     test = TestOverride(AlertState.HEADS_UP, T0 + timedelta(seconds=10), "t1",
-                        LookSet.single(Look((255, 255, 0), 70, flash=True)))
+                        LookSet.single(Look((255, 255, 0), 70, attention="flash")))
     during = run(house, conditions=BOTH, tests={"second": test})
     claim = during.decisions["light"][L1]
     assert claim.test and claim.alert_id == "second"
-    assert claim.looks.looks == (Look((255, 255, 0), 70, flash=True),)
+    assert claim.looks.looks == (Look((255, 255, 0), 70, attention="flash"),)
     assert claim.flash_token == "|test:t1|heads_up|"
     assert during.decisions["light"][L2].alert_id == "first"  # not under test
     assert during.alerts["second"].next_run == T0 + timedelta(seconds=10)
@@ -180,3 +180,33 @@ def test_look_capabilities_list_an_effect_once_ignoring_case() -> None:
     caps = Light.look_capabilities({"lights": [L1, L2]}, states)
     assert caps["effects"] == ["Pulse", "rainbow", "Strobe"]
     assert caps["by_light"][L2] == ["pulse", "Strobe"]
+
+
+def test_an_old_config_behaves_as_before() -> None:
+    """0.1's stored looks (``flash`` only): flash false or missing gives no token; flash true
+    gives the same token as before."""
+    stored = {"alerts": [
+        {"id": "quiet", "name": "Quiet", "button": None,
+         "looks": {"running": {"color": [0, 0, 255], "brightness": 40, "effect": None,
+                               "flash": False}},
+         "blocks": [{"id": "in1", "kind": "stub_input", "settings": {
+             "when": RUNNING, "state": "running"}},
+             {"id": "l1", "kind": "light", "settings": {"lights": [L1], "scale": 100}}]},
+        {"id": "loud", "name": "Loud", "button": None,
+         "looks": {"needs_you": {"color": [255, 0, 0], "brightness": 100, "effect": None,
+                                 "flash": True}},
+         "blocks": [{"id": "in2", "kind": "stub_input", "settings": {"when": FINISHED}},
+                    {"id": "l2", "kind": "light", "settings": {"lights": [L2]}}]},
+        {"id": "plain", "name": "Plain", "button": None, "looks": {},
+         "blocks": [{"id": "in3", "kind": "stub_input", "settings": {"when": FINISHED}},
+                    {"id": "l3", "kind": "light", "settings": {"lights": ["light.three"]}}]},
+    ]}
+    house = House.from_dict(stored)
+    result = run(house, conditions={**answer("in1", "when", RUNNING, True),
+                                    **answer("in2", "when", FINISHED, True),
+                                    **answer("in3", "when", FINISHED, True)})
+    decision = result.decisions["light"]
+    assert decision[L1].flash_token is None
+    assert decision["light.three"].flash_token is None  # the default looks never flash
+    assert decision[L2].flash_token == f"in2|{result.alerts['loud'].shown.key}|needs_you|" \
+                                       f"{result.alerts['loud'].shown.since.isoformat()}"
