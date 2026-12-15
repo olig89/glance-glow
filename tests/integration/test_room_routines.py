@@ -315,3 +315,70 @@ async def test_room_routines_set_up_after_glance_glow(hass: HomeAssistant) -> No
     FakeRoomRoutines(hass, ROOMS)
     await hass.async_block_till_done()
     assert runtime.room_routines.available and runtime.room_routines.answered
+
+
+# --- GG-27: the guard while Room Routines loads; the last known lights; removal -------------
+
+
+async def test_the_guard_reads_options_while_room_routines_is_loading(hass: HomeAssistant,
+                                                                      rr) -> None:
+    entry = old_room_routines(hass, [ISLAND])
+    for state in (ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.UNLOAD_IN_PROGRESS,
+                  ConfigEntryState.SETUP_RETRY, ConfigEntryState.LOADED):
+        entry.mock_state(hass, state)
+        assert rr.room_lights() == {ISLAND}, state
+
+
+async def test_the_last_known_lights_guard_the_next_start(hass: HomeAssistant, hass_storage,
+                                                          freezer) -> None:
+    fake = FakeRoomRoutines(hass, ROOMS)
+    first = RoomRoutines(hass)
+    await first.async_load()
+    await first.async_refresh()
+    freezer.tick(timedelta(seconds=2))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert set(hass_storage["glance_glow.room_routines"]["data"]["room_lights"]) == {
+        ISLAND, SHELF, CIRCUIT, PENDANT}
+    # The next start: Room Routines' entry not loaded yet, get_rooms answers nothing.
+    fake.set_up = False
+    fake.entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+    second = RoomRoutines(hass)
+    await second.async_load()
+    assert not await second.async_refresh()
+    assert second.room_lights() == {ISLAND, SHELF, CIRCUIT, PENDANT}
+
+
+async def test_removing_room_routines_forgets_its_rooms(hass: HomeAssistant, fake, rr) -> None:
+    await rr.async_refresh()
+    assert rr.answered
+    await hass.config_entries.async_remove(fake.entry.entry_id)
+    assert not rr.answered and rr.room_lights() == frozenset() and rr.holdable() == frozenset()
+
+
+async def test_an_empty_answer_that_persists_drops_the_cache(hass: HomeAssistant, fake, rr,
+                                                             freezer) -> None:
+    told = []
+    rr.async_add_listener(lambda: told.append(1))
+    await rr.async_refresh()
+    fake.unload()
+    await hass.async_block_till_done()
+    assert rr.answered  # a reload: kept for now
+    freezer.tick(timedelta(seconds=301))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert not rr.answered and rr.holdable() == frozenset()
+    assert rr.room_lights() == {ISLAND, SHELF, CIRCUIT, PENDANT}  # still guarded: last known
+    assert len(told) == 2
+
+
+async def test_a_short_timeout_for_the_page(hass: HomeAssistant, rr) -> None:
+    import asyncio
+
+    async def slow(call):
+        await asyncio.sleep(5)
+        return {"rooms": {}, "holds": {}}
+
+    hass.services.async_register("room_routines", "get_rooms", slow,
+                                 supports_response=SupportsResponse.ONLY)
+    assert await rr.async_refresh(timeout=0.05) is False

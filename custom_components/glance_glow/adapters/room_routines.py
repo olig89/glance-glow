@@ -43,6 +43,8 @@ from homeassistant.const import EVENT_COMPONENT_LOADED, EVENT_SERVICE_REGISTERED
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceNotFound, ServiceValidationError
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.storage import Store
 
 from ..const import DOMAIN
 
@@ -55,6 +57,13 @@ SERVICE_GET_ROOMS = "get_rooms"
 EVENT_ROOMS_CHANGED = f"{ROOM_ROUTINES}_rooms_changed"
 SOURCE_PREFIX = f"{DOMAIN}."  # every hold Glance Glow starts: glance_glow.<alert id>
 CALL_TIMEOUT = 30  # seconds per Room Routines call
+STORE_KEY = f"{DOMAIN}.room_routines"  # the last known room lights, for the next start
+STORE_VERSION = 1
+EMPTY_RECHECK = 300  # seconds: an empty answer after its event, asked again, then believed
+# Entry states in which Room Routines may be driving its lights (or about to): the guard reads
+# their options while get_rooms hasn't answered.
+_NOT_RUNNING = frozenset({ConfigEntryState.NOT_LOADED, ConfigEntryState.SETUP_ERROR,
+                          ConfigEntryState.MIGRATION_ERROR})
 ISSUE_ID = "room_routines_lights"
 
 
@@ -160,12 +169,13 @@ def _has_holds(hass: HomeAssistant) -> bool:
         ROOM_ROUTINES, SERVICE_START)
 
 
-async def _async_get_rooms(hass: HomeAssistant) -> RoomsAnswer | None:
+async def _async_get_rooms(hass: HomeAssistant,
+                           timeout: float = CALL_TIMEOUT) -> RoomsAnswer | None:
     """Room Routines' rooms and holds, or None (missing, not set up, or failing)."""
     if not hass.services.has_service(ROOM_ROUTINES, SERVICE_GET_ROOMS):
         return None
     try:
-        async with asyncio.timeout(CALL_TIMEOUT):
+        async with asyncio.timeout(timeout):
             raw = await hass.services.async_call(ROOM_ROUTINES, SERVICE_GET_ROOMS, {},
                                                  blocking=True, return_response=True)
     except (HomeAssistantError, vol.Invalid, TimeoutError) as err:
@@ -177,15 +187,19 @@ async def _async_get_rooms(hass: HomeAssistant) -> RoomsAnswer | None:
     return RoomsAnswer.parse(raw)
 
 
+def _present(hass: HomeAssistant) -> bool:
+    """Room Routines is set up here (a config entry in any state)."""
+    return bool(hass.config_entries.async_entries(ROOM_ROUTINES))
+
+
 def _fallback_lights(hass: HomeAssistant) -> frozenset[str] | None:
     """Every light in Room Routines' private options (before 0.18.0, and until the first
-    ``get_rooms`` answer); None when no Room Routines entry is loaded."""
-    if ROOM_ROUTINES not in hass.config.components:
-        return None
+    ``get_rooms`` answer), read from entries that are loaded or loading, reloading or
+    unloading; None when there is none."""
     lights: set[str] = set()
     loaded = False
     for entry in hass.config_entries.async_entries(ROOM_ROUTINES):
-        if entry.state is not ConfigEntryState.LOADED:
+        if entry.state in _NOT_RUNNING:
             continue
         loaded = True
         rooms = entry.options.get("rooms")
@@ -210,12 +224,43 @@ class RoomRoutines:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self._answer: RoomsAnswer | None = None
-        self._fallback: frozenset[str] = frozenset()  # the last private-options set read
+        # The last known room lights (an answer or the options), kept in a store (the
+        # runtime's ``async_load``) so a start while Room Routines is still loading is guarded.
+        self._known: frozenset[str] = frozenset()
+        self._store: Store[dict[str, Any]] | None = None
         self._lock = asyncio.Lock()
         self._listeners: list[Callable[[], None]] = []
         self._unsubs: list[CALLBACK_TYPE] = []
         self._refresh_pending = False
+        self._recheck: CALLBACK_TYPE | None = None
+        self.refreshed = False  # a refresh has been tried since the start
         self._stopped = False
+
+    async def async_load(self) -> None:
+        """Read the last known room lights (the runtime, at start) and keep them from now on."""
+        self._store = Store(self.hass, STORE_VERSION, STORE_KEY)
+        try:
+            data = await self._store.async_load()
+        except Exception:  # noqa: BLE001 - the options and a fresh answer still guard
+            _LOGGER.warning("The last known Room Routines lights can't be read", exc_info=True)
+            return
+        if isinstance(data, Mapping):
+            self._known = frozenset(_strings(data.get("room_lights")))
+
+    def _remember(self, lights: frozenset[str]) -> None:
+        if lights == self._known:
+            return
+        self._known = lights
+        if self._store is not None:
+            self._store.async_delay_save(lambda: {"room_lights": sorted(self._known)}, 1)
+
+    def _check_present(self) -> bool:
+        """Room Routines removed (no entry left): its rooms are forgotten."""
+        if _present(self.hass):
+            return True
+        self._answer = None
+        self._remember(frozenset())
+        return False
 
     # --- what Room Routines says ----------------------------------------------------------------
 
@@ -225,47 +270,64 @@ class RoomRoutines:
         return _has_holds(self.hass)
 
     @property
+    def present(self) -> bool:
+        """Room Routines is set up here (an entry in any state, loaded or not yet)."""
+        return _present(self.hass)
+
+    @property
     def answered(self) -> bool:
         """A ``get_rooms`` answer is cached (since the start)."""
-        return self._answer is not None
+        return self._check_present() and self._answer is not None
 
     def rooms(self) -> Mapping[str, Room]:
-        return self._answer.rooms if self._answer is not None else {}
+        return self._answer.rooms if self.answered and self._answer is not None else {}
 
     def room_lights(self) -> frozenset[str]:
         """Every light some room controls (power circuits included): never to be written by
-        Glance Glow itself. The last known set while Room Routines is reloading or down."""
+        Glance Glow itself. Without an answer yet: Room Routines' options (an entry that is
+        loaded or loading), else the last known set (kept across Glance Glow's restarts)."""
+        if not self._check_present():
+            return frozenset()
         if self._answer is not None:
-            return frozenset(light for room in self._answer.rooms.values()
-                             for light in (*room.lights, *room.can_hold))
-        read = _fallback_lights(self.hass)
-        if read is not None:  # a loaded Room Routines answered; else keep the last set
-            self._fallback = read
-        return self._fallback
+            lights = frozenset(light for room in self._answer.rooms.values()
+                               for light in (*room.lights, *room.can_hold))
+        else:
+            read = _fallback_lights(self.hass)
+            lights = read if read is not None else self._known
+        self._remember(lights)
+        return lights
 
     def holdable(self) -> frozenset[str]:
         """The lights a hold can take (every room's ``can_hold``); empty before an answer."""
-        if self._answer is None:
+        if not self.answered or self._answer is None:
             return frozenset()
         return frozenset(light for room in self._answer.rooms.values() for light in room.can_hold)
 
     def holds(self) -> Mapping[str, Hold]:
         """The holds by source, as of the last answer (Glance Glow's and everyone else's)."""
-        return self._answer.holds if self._answer is not None else {}
+        return self._answer.holds if self.answered and self._answer is not None else {}
 
     # --- refreshing -----------------------------------------------------------------------------
 
-    async def async_refresh(self) -> bool:
+    async def async_refresh(self, timeout: float = CALL_TIMEOUT) -> bool:
         """Ask ``get_rooms`` again. True when it answered (the cache was replaced); otherwise
-        the last known answer stays."""
-        async with self._lock:
-            return await self._async_refresh_locked()
+        the last known answer stays. ``timeout`` bounds the whole wait (a page's request
+        passes a short one)."""
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._lock:
+                    return await self._async_refresh_locked(timeout)
+        except TimeoutError:
+            _LOGGER.debug("Room Routines' rooms not read within %s s", timeout)
+            return False
 
-    async def _async_refresh_locked(self) -> bool:
-        answer = await _async_get_rooms(self.hass)
+    async def _async_refresh_locked(self, timeout: float = CALL_TIMEOUT) -> bool:
+        self.refreshed = True
+        answer = await _async_get_rooms(self.hass, timeout)
         if answer is None:
             return False
         self._answer = answer
+        self.room_lights()  # remembered for the next start
         return True
 
     @callback
@@ -312,18 +374,45 @@ class RoomRoutines:
         self._refresh_pending = False
         if self._stopped:
             return
-        await self.async_refresh()
+        answered = await self.async_refresh()
         if self._stopped:
             return
+        self._cancel_recheck()
+        if not answered and self._answer is not None \
+                and self.hass.services.has_service(ROOM_ROUTINES, SERVICE_GET_ROOMS):
+            # Empty after its event: reloading, or its rooms are gone. Ask again later; still
+            # empty then, the cached rooms and holds are dropped (the guard keeps the options,
+            # or the last known lights).
+            self._recheck = async_call_later(self.hass, EMPTY_RECHECK, self._recheck_empty)
         for listener in list(self._listeners):
             try:
                 listener()
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("A Room Routines listener failed")
 
+    def _cancel_recheck(self) -> None:
+        if self._recheck is not None:
+            self._recheck()
+            self._recheck = None
+
+    @callback
+    def _recheck_empty(self, _now: Any) -> None:
+        self._recheck = None
+        if not self._stopped:
+            self.hass.async_create_task(self._async_recheck_empty(),
+                                        f"{DOMAIN} room routines recheck", eager_start=False)
+
+    async def _async_recheck_empty(self) -> None:
+        if not await self.async_refresh() and not self._stopped:
+            _LOGGER.debug("Room Routines still lists no rooms: forgetting the cached ones")
+            self._answer = None
+            for listener in list(self._listeners):
+                listener()
+
     @callback
     def async_stop(self) -> None:
         self._stopped = True
+        self._cancel_recheck()
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()

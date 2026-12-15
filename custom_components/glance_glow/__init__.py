@@ -96,5 +96,9 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     from .adapters.room_routines import async_end_all_holds
 
+    from .adapters.room_routines import STORE_KEY as RR_STORE_KEY
+    from .adapters.room_routines import STORE_VERSION as RR_STORE_VERSION
+
     await Store(hass, STORE_VERSION, STORE_KEY).async_remove()
+    await Store(hass, RR_STORE_VERSION, RR_STORE_KEY).async_remove()
     await async_end_all_holds(hass)
