@@ -115,3 +115,12 @@ test("a new block starts from its fields' defaults", () => {
     { state: "needs_you", gestures: ["press"] }
   );
 });
+
+test("the look editor offers the outputs' effects and stores no effect as null", async () => {
+  const { lookSchema, fromLookForm } = await import("../../custom_components/glance_glow/www/glance-glow-panel.js");
+  const effect = lookSchema(["pulse", "none", "rainbow"]).find((f) => f.name === "effect");
+  assert.deepEqual(effect.selector.select.options.map((o) => o.value), ["none", "pulse", "rainbow"]);
+  assert.equal(effect.selector.select.custom_value, true);
+  assert.deepEqual(fromLookForm({ color: [1, 2, 3], brightness: 40, effect: "none" }), { color: [1, 2, 3], brightness: 40, effect: null, flash: false });
+  assert.deepEqual(fromLookForm({ color: [1, 2, 3], effect: "pulse", flash: true }), { color: [1, 2, 3], brightness: 100, effect: "pulse", flash: true });
+});

@@ -26,6 +26,13 @@ const MODE_HELP = {
   live: "Shows on its lights and runs its actions.",
 };
 const HOLD_LABEL = { snooze: "Snoozed", night: "Night" };
+const LOOK_STATES = ["needs_you", "heads_up", "running", "scheduled"];
+const STATE_HELP = {
+  scheduled: "Something will happen on its own; nothing to do.",
+  running: "It's happening now.",
+  heads_up: "Soon: the bins go out tonight, the plants are due today.",
+  needs_you: "Act now.",
+};
 const ERRORS = {
   not_set_up: "Glance Glow isn't set up. Add it under Settings → Devices & services.",
   unknown_alert: "That alert no longer exists. The page has been refreshed.",
@@ -117,6 +124,7 @@ class GlanceGlowPanel extends Base {
     this._open = null; // alert id whose detail is open
     this._history = {}; // alert id -> {loading, entries, error}
     this._houseDraft = null; // {house_blocks, default_snooze_minutes, errors}
+    this._editor = null; // {id (null: new), draft: alert config, errors, effects, testing}
     this._dragging = null; // alert id being dragged on the shelf
     this._notice = null; // {text, bad}
     this._busy = false;
@@ -190,7 +198,7 @@ class GlanceGlowPanel extends Base {
   }
 
   _editing() {
-    return !!(this._houseDraft || this._dragging);
+    return !!(this._houseDraft || this._dragging || this._editor);
   }
 
   _kind(name) {
@@ -249,6 +257,7 @@ class GlanceGlowPanel extends Base {
 
   _body(d) {
     if (this._tab === "house") return this._house(d);
+    if (this._editor) return this._alertEditor(d);
     const alert = this._open && d.alerts.find((a) => a.id === this._open);
     if (alert) return this._detail(d, alert);
     this._open = null;
@@ -340,6 +349,7 @@ class GlanceGlowPanel extends Base {
         </div>
         ${this._modeRow(d, a)}
         ${admin ? this._blockProblems(a) : ""}
+        ${admin && a.config ? `<div class="row"><button class="btn" data-edit="${esc(a.id)}"><ha-icon icon="mdi:pencil"></ha-icon> Edit</button></div>` : ""}
       </div>
       ${admin ? `<h2>History</h2>
       <div class="card history">
@@ -391,6 +401,120 @@ class GlanceGlowPanel extends Base {
       this._history[id] = { error: err.code === "not_available" ? "History needs the logbook." : err.message || String(err) };
     }
     if (this._open === id && !this._editing()) this._render();
+  }
+
+  // ---- the alert editor ----
+
+  async _openEditor(id) {
+    const a = this._data.alerts.find((x) => x.id === id);
+    if (!a?.config) return;
+    this._editor = { id, draft: JSON.parse(JSON.stringify(a.config)), errors: [], effects: [] };
+    this._render();
+    this._loadEffects();
+  }
+
+  // The effects the alert's outputs offer, for the look editor (asked again when outputs change).
+  async _loadEffects() {
+    const ed = this._editor;
+    if (!ed) return;
+    try {
+      const caps = await this._hass.callWS({ type: "glance_glow/look_capabilities", blocks: ed.draft.blocks || [] });
+      if (this._editor !== ed) return;
+      const before = JSON.stringify(ed.effects);
+      ed.effects = caps.effects || [];
+      if (JSON.stringify(ed.effects) !== before) this._render();
+    } catch (err) {
+      /* the effect list just stays as it was */
+    }
+  }
+
+  _lookOf(state) {
+    const own = this._editor?.draft.looks?.[state];
+    return own || this._catalogue?.default_looks?.[state] || { color: [255, 255, 255], brightness: 100, effect: null, flash: false };
+  }
+
+  _lookPreview(state) {
+    const l = this._lookOf(state);
+    const c = `rgb(${l.color.map(Number).join(",")})`;
+    const pulse = state === "needs_you" ? " pulse" : "";
+    return `<span class="lamp${pulse}" data-preview="${state}" style="--c1:${c};--c2:${c};--glow:${0.35 + (0.65 * (l.brightness ?? 100)) / 100}"></span>`;
+  }
+
+  _alertEditor(d) {
+    const ed = this._editor;
+    const a = ed.id && d.alerts.find((x) => x.id === ed.id);
+    const errors = mapErrors(ed.errors, "blocks", (i) => this._kind(ed.draft.blocks?.[i]?.kind)?.schema);
+    const lookErrors = (state) =>
+      Object.entries(errors.fields)
+        .filter(([path]) => path === `looks.${state}` || path.startsWith(`looks.${state}.`))
+        .map(([, m]) => m);
+    const canTest = !!(ed.id && d.running);
+    return `
+      <button class="btn text back" data-action="close-editor"><ha-icon icon="mdi:arrow-left"></ha-icon> ${a ? esc(a.name) : "All alerts"}</button>
+      ${this._formsWarning()}
+      ${errors.base.length ? `<div class="card warn">${errors.base.map(esc).join("<br>")}</div>` : ""}
+      <div class="card"><div data-form="alert"></div></div>
+      <h2>Looks</h2>
+      <p class="explain">How each state shows on the alert's lights. A state the alert never reaches can stay as it is; a calendar kind's own look replaces these.${canTest ? " <b>Test</b> shows a look on the real lights for ten seconds, in any mode." : ""}</p>
+      <div class="looks">
+        ${LOOK_STATES.map((state) => {
+          const own = !!ed.draft.looks?.[state];
+          const errs = lookErrors(state);
+          return `<div class="card look" data-look="${state}">
+            <div class="lookhead">
+              ${this._lookPreview(state)}
+              <div class="grow">
+                <div class="blocktitle">${esc(STATE_LABEL[state])}${own ? "" : ` <span class="tag">Default</span>`}</div>
+                <div class="meta">${esc(STATE_HELP[state])}</div>
+              </div>
+              ${canTest ? `<button class="btn small" data-test="${state}" aria-label="Test ${esc(STATE_LABEL[state])} on the lights"><ha-icon icon="mdi:lightbulb-on-outline"></ha-icon> Test</button>` : ""}
+              ${own ? `<button class="iconbtn" data-reset-look="${state}" aria-label="Back to the default ${esc(STATE_LABEL[state])} look" title="Back to the default"><ha-icon icon="mdi:restore"></ha-icon></button>` : ""}
+            </div>
+            <div data-form="look:${state}"></div>
+            ${errs.length ? `<div class="bad">${errs.map(esc).join("<br>")}</div>` : ""}
+          </div>`;
+        }).join("")}
+      </div>
+      ${ed.id && !canTest ? `<p class="meta">Test works while Glance Glow is running.</p>` : ""}
+      <div class="savebar">
+        <button class="btn primary" data-action="save-alert" ${this._busy ? "disabled" : ""}>Save</button>
+        <button class="btn" data-action="close-editor">Cancel</button>
+        <span class="grow"></span>
+        ${ed.id ? `<button class="btn danger" data-action="delete-alert"><ha-icon icon="mdi:delete-outline"></ha-icon> Delete</button>` : ""}
+      </div>`;
+  }
+
+  async _saveAlert() {
+    const ed = this._editor;
+    const result = await this._call({ type: "glance_glow/save_alert", alert: ed.draft });
+    if (!result) return this._render();
+    if (!result.ok) {
+      ed.errors = result.errors;
+      this._notice = { text: "Not saved: see the marked fields.", bad: true };
+      return this._render();
+    }
+    this._editor = null;
+    this._open = result.alert.id;
+    this._notice = { text: `${result.alert.name} saved.` };
+    this._render();
+  }
+
+  async _deleteAlert() {
+    const ed = this._editor;
+    if (!confirm(`Delete ${ed.draft.name || "this alert"}? Its lights go off and its history stays in the logbook.`)) return;
+    const result = await this._call({ type: "glance_glow/remove_alert", alert_id: ed.id }, `${ed.draft.name} deleted.`);
+    if (!result) return this._render();
+    this._editor = null;
+    this._open = null;
+    this._render();
+  }
+
+  async _test(state) {
+    const ed = this._editor;
+    const result = await this._call({ type: "glance_glow/test", alert_id: ed.id, state, look: this._lookOf(state) });
+    if (result && !result.ok) this._notice = { text: result.errors.map((e) => e.message).join("; "), bad: true };
+    else if (result) this._notice = { text: `Showing ${STATE_LABEL[state]} on the lights for ten seconds.` };
+    this._render();
   }
 
   // ---- the house ----
@@ -513,6 +637,40 @@ class GlanceGlowPanel extends Base {
   // again (most changes don't: the form shows them already).
   _formSpec(key) {
     const [where, index] = key.split(":");
+    if (where === "alert" && this._editor) {
+      const ed = this._editor;
+      return {
+        schema: [
+          { name: "name", label: "Name", required: true, selector: { text: {} } },
+          { name: "button", label: "Button", description: "A push button (an event entity) whose presses reach this alert. Its reactions decide what a press does.", selector: { entity: { domain: ["event"] } } },
+        ],
+        data: { name: ed.draft.name || "", button: ed.draft.button || undefined },
+        error: { ...fieldError(ed.errors, "name"), ...fieldError(ed.errors, "button") },
+        set: (v) => {
+          ed.draft.name = v.name || "";
+          ed.draft.button = v.button || null;
+        },
+      };
+    }
+    if (where === "look" && this._editor) {
+      const ed = this._editor;
+      const state = index;
+      const look = this._lookOf(state);
+      return {
+        schema: lookSchema(ed.effects),
+        data: { ...look, effect: look.effect || "none" },
+        error: {},
+        set: (v) => {
+          ed.draft.looks = ed.draft.looks || {};
+          const first = !ed.draft.looks[state];
+          ed.draft.looks[state] = fromLookForm(v);
+          if (first) return true; // the Default tag and the reset button
+          const el = this.shadowRoot.querySelector(`[data-preview="${state}"]`);
+          if (el) el.outerHTML = this._lookPreview(state);
+          return false;
+        },
+      };
+    }
     if (where === "snooze") {
       const house = this._houseDraft || this._data.house;
       return {
@@ -585,6 +743,18 @@ class GlanceGlowPanel extends Base {
           draft.errors = [];
           this._render();
         }
+      })
+    );
+    root.querySelectorAll("[data-edit]").forEach((el) =>
+      el.addEventListener("click", () => this._openEditor(el.dataset.edit))
+    );
+    root.querySelectorAll("[data-test]").forEach((el) =>
+      el.addEventListener("click", () => this._test(el.dataset.test))
+    );
+    root.querySelectorAll("[data-reset-look]").forEach((el) =>
+      el.addEventListener("click", () => {
+        delete this._editor.draft.looks[el.dataset.resetLook];
+        this._render();
       })
     );
     root.querySelectorAll("[data-add-house]").forEach((el) =>
@@ -660,6 +830,14 @@ class GlanceGlowPanel extends Base {
         return this._render();
       case "save-house":
         return this._saveHouse();
+      case "close-editor":
+        this._editor = null;
+        this._notice = null;
+        return this._render();
+      case "save-alert":
+        return this._saveAlert();
+      case "delete-alert":
+        return this._deleteAlert();
       case "cancel-house":
         this._houseDraft = null;
         this._notice = null;
@@ -771,6 +949,28 @@ export function formSchema(schema, effects = []) {
   return (schema || []).map((item) => ({ ...item, selector: patch(item.selector) }));
 }
 
+// The look editor's fields: colour, brightness, an effect (those the alert's outputs offer; any
+// other can be typed) and the flash.
+export function lookSchema(effects = []) {
+  const options = ["none", ...effects.filter((e) => e && e !== "none")];
+  return [
+    { name: "color", label: "Colour", required: true, selector: { color_rgb: {} } },
+    { name: "brightness", label: "Brightness", selector: { number: { min: 1, max: 100, step: 1, mode: "slider", unit_of_measurement: "%" } } },
+    { name: "effect", label: "Effect", selector: { select: { mode: "dropdown", custom_value: true, options: options.map((o) => ({ value: o, label: o === "none" ? "None" : o })) } } },
+    { name: "flash", label: "Flash when it starts", selector: { boolean: {} } },
+  ];
+}
+
+// A look from the look editor's form, as stored ("none" is no effect).
+export function fromLookForm(v) {
+  return {
+    color: (v.color || [255, 255, 255]).map(Number),
+    brightness: v.brightness ?? 100,
+    effect: !v.effect || v.effect === "none" ? null : v.effect,
+    flash: !!v.flash,
+  };
+}
+
 // Settings for a new block: each field's default.
 export function defaultSettings(schema) {
   const out = {};
@@ -863,6 +1063,11 @@ const STYLES = `
   .blockhead { display:flex; align-items:flex-start; gap:8px; margin-bottom:4px; }
   .blocktitle { font-weight:500; }
   .addrow { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; }
+  .looks { display:grid; gap:10px; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
+  .look { margin:0; padding:12px 16px; }
+  .lookhead { display:flex; align-items:center; gap:12px; margin-bottom:6px; }
+  .tag { font-size:11px; font-weight:400; color: var(--secondary-text-color); border:1px solid var(--divider-color); border-radius:8px; padding:0 6px; margin-left:4px; }
+  .btn.danger { color: var(--error-color, #db4437); border-color: var(--error-color, #db4437); }
   .savebar { position:sticky; bottom:0; display:flex; gap:8px; padding:12px 0; background: var(--primary-background-color); border-top:1px solid var(--divider-color); margin-top:16px; }
 
   @media (max-width: 600px) {
