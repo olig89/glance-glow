@@ -281,7 +281,7 @@ async def test_flash_once_and_not_after_a_restart(hass: HomeAssistant, hass_stor
     lights.take()
     hass.states.async_set("input_boolean.a", "on")
     await hass.async_block_till_done()
-    look = Look((255, 0, 0), 100, flash=True)
+    look = Look((255, 0, 0), 100, attention="flash")
     assert lights.take() == [("turn_off", {"entity_id": L1}), on(L1, look)]  # flashed once
     hass.states.async_set("input_boolean.a", "on", {"x": 1})
     await entry.runtime_data.async_evaluate()

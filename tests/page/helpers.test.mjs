@@ -16,7 +16,7 @@ const LOOK = {
       color: { label: "Colour", selector: { color_rgb: {} } },
       brightness: { label: "Brightness", selector: { number: { min: 1, max: 100 } } },
       effect: { label: "Effect", selector: { select: { options: [{ value: "none", label: "None" }], custom_value: true } } },
-      flash: { label: "Flash when it starts", selector: { boolean: {} } },
+      attention: { label: "Attention when it starts", selector: { select: { options: [{ value: "default", label: "Default" }, { value: "none", label: "None" }, { value: "flash", label: "Flash" }, { value: "brighten", label: "Brighten" }] } } },
     },
   },
 };
@@ -121,8 +121,20 @@ test("the look editor offers the outputs' effects and stores no effect as null",
   const effect = lookSchema(["pulse", "none", "rainbow"]).find((f) => f.name === "effect");
   assert.deepEqual(effect.selector.select.options.map((o) => o.value), ["none", "pulse", "rainbow"]);
   assert.equal(effect.selector.select.custom_value, true);
-  assert.deepEqual(fromLookForm({ color: [1, 2, 3], brightness: 40, effect: "none" }), { color: [1, 2, 3], brightness: 40, effect: null, flash: false });
-  assert.deepEqual(fromLookForm({ color: [1, 2, 3], effect: "pulse", flash: true }), { color: [1, 2, 3], brightness: 100, effect: "pulse", flash: true });
+  assert.deepEqual(fromLookForm({ color: [1, 2, 3], brightness: 40, effect: "none" }), { color: [1, 2, 3], brightness: 40, effect: null, attention: "none", flash: false });
+  assert.deepEqual(fromLookForm({ color: [1, 2, 3], effect: "pulse", attention: "flash" }), { color: [1, 2, 3], brightness: 100, effect: "pulse", attention: "flash", flash: true });
+  assert.deepEqual(fromLookForm({ color: [1, 2, 3], attention: "brighten", flash: true }), { color: [1, 2, 3], brightness: 100, effect: null, attention: "brighten", flash: false });
+});
+
+test("the look editor's attention: four choices; a look from 0.1 reads its flash", async () => {
+  const { lookSchema, attentionOf } = await import("../../custom_components/glance_glow/www/glance-glow-panel.js");
+  const attention = lookSchema([]).find((f) => f.name === "attention");
+  assert.deepEqual(attention.selector.select.options.map((o) => o.value), ["default", "none", "flash", "brighten"]);
+  assert.equal(lookSchema([]).some((f) => f.name === "flash"), false);
+  assert.equal(attentionOf({ flash: true }), "flash");
+  assert.equal(attentionOf({ flash: false }), "none");
+  assert.equal(attentionOf({}), "none");
+  assert.equal(attentionOf({ attention: "default", flash: false }), "default");
 });
 
 const KINDS = {

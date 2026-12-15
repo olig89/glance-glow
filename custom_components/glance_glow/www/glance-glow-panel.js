@@ -449,7 +449,7 @@ class GlanceGlowPanel extends Base {
 
   _lookOf(state) {
     const own = this._editor?.draft.looks?.[state];
-    return own || this._catalogue?.default_looks?.[state] || { color: [255, 255, 255], brightness: 100, effect: null, flash: false };
+    return own || this._catalogue?.default_looks?.[state] || { color: [255, 255, 255], brightness: 100, effect: null, attention: "none", flash: false };
   }
 
   _lookPreview(state) {
@@ -781,7 +781,7 @@ class GlanceGlowPanel extends Base {
       const look = this._lookOf(state);
       return {
         schema: lookSchema(ed.effects),
-        data: { ...look, effect: look.effect || "none" },
+        data: { ...look, effect: look.effect || "none", attention: attentionOf(look) },
         error: {},
         set: (v) => {
           ed.draft.looks = ed.draft.looks || {};
@@ -1132,25 +1132,42 @@ export function formSchema(schema, effects = []) {
   return (schema || []).map((item) => ({ ...item, selector: patch(item.selector) }));
 }
 
+// What a look does when its state starts. Default is each light's own setting (House, Lights).
+export const ATTENTION_OPTIONS = [
+  { value: "default", label: "Default" },
+  { value: "none", label: "None" },
+  { value: "flash", label: "Flash" },
+  { value: "brighten", label: "Brighten" },
+];
+
+// A stored look's attention (looks from before 0.2 have only the flash flag).
+export function attentionOf(look) {
+  if (look && ATTENTION_OPTIONS.some((o) => o.value === look.attention)) return look.attention;
+  return look?.flash ? "flash" : "none";
+}
+
 // The look editor's fields: colour, brightness, an effect (those the alert's outputs offer; any
-// other can be typed) and the flash.
+// other can be typed) and the attention when its state starts.
 export function lookSchema(effects = []) {
   const options = ["none", ...effects.filter((e) => e && e !== "none")];
   return [
     { name: "color", label: "Colour", required: true, selector: { color_rgb: {} } },
     { name: "brightness", label: "Brightness", selector: { number: { min: 1, max: 100, step: 1, mode: "slider", unit_of_measurement: "%" } } },
     { name: "effect", label: "Effect", selector: { select: { mode: "dropdown", custom_value: true, options: options.map((o) => ({ value: o, label: o === "none" ? "None" : o })) } } },
-    { name: "flash", label: "Flash when it starts", selector: { boolean: {} } },
+    { name: "attention", label: "Attention when it starts", selector: { select: { mode: "dropdown", options: ATTENTION_OPTIONS } } },
   ];
 }
 
-// A look from the look editor's form, as stored ("none" is no effect).
+// A look from the look editor's form, as stored ("none" is no effect). ``flash`` is kept for
+// versions before 0.2 (true only for the flash attention).
 export function fromLookForm(v) {
+  const attention = attentionOf(v);
   return {
     color: (v.color || [255, 255, 255]).map(Number),
     brightness: v.brightness ?? 100,
     effect: !v.effect || v.effect === "none" ? null : v.effect,
-    flash: !!v.flash,
+    attention,
+    flash: attention === "flash",
   };
 }
 

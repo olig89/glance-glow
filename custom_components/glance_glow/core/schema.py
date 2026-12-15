@@ -18,8 +18,8 @@ duration duration                         ``{"hours", "minutes", "seconds"}`` (+
 color    color_rgb                        ``[r, g, b]``
 action   action                           a list of HA actions, as given
 condition condition                       a list of HA conditions (implicit AND)
-look     object (fields; the page's own   ``{"color", "brightness", "effect", "flash"}``
-         look editor replaces it)
+look     object (fields; the page's own   ``{"color", "brightness", "effect", "attention",
+         look editor replaces it)         "flash"}`` (``flash`` for versions before 0.2)
 objects  object (fields + multiple)       a list of dicts, each per ``fields``
 ======== ================================ ===========================================
 
@@ -36,6 +36,14 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import time, timedelta
 from typing import Any
+
+from .model import (
+    ATTENTION_BRIGHTEN,
+    ATTENTION_DEFAULT,
+    ATTENTION_FLASH,
+    ATTENTION_NONE,
+    ATTENTIONS,
+)
 
 ENTITY = "entity"
 STATE = "state"
@@ -339,7 +347,10 @@ def normalise_color(raw: Any) -> tuple[int, int, int]:
 
 
 def normalise_look(raw: Any) -> dict[str, Any]:
-    """A look as stored: colour required; brightness 1-100 (default 100); effect or None; flash."""
+    """A look as stored: colour required; brightness 1-100 (default 100); effect or None; the
+    attention when its state starts (``ATTENTIONS``; without one, the old ``flash`` flag says
+    flash or none). ``flash`` is written too (true only for ``flash``), so versions before 0.2
+    still read it."""
     if not isinstance(raw, Mapping):
         raise TypeError("must be a look")
     color = normalise_color(raw.get("color"))
@@ -352,11 +363,16 @@ def normalise_look(raw: Any) -> dict[str, Any]:
     effect = raw.get("effect") or None
     if effect is not None and not isinstance(effect, str):
         raise TypeError("effect must be text")
-    flash = raw.get("flash", False)
-    if not isinstance(flash, bool):
-        raise TypeError("flash must be true or false")
+    attention = raw.get("attention")
+    if attention is None:
+        flash = raw.get("flash", False)
+        if not isinstance(flash, bool):
+            raise TypeError("flash must be true or false")
+        attention = ATTENTION_FLASH if flash else ATTENTION_NONE
+    elif attention not in ATTENTIONS:
+        raise ValueError(f"attention must be one of: {', '.join(ATTENTIONS)}")
     return {"color": list(color), "brightness": round(brightness), "effect": effect,
-            "flash": flash}
+            "attention": attention, "flash": attention == ATTENTION_FLASH}
 
 
 def _action_list(raw: Any) -> list[dict[str, Any]]:
@@ -458,13 +474,22 @@ def value_at(settings: Mapping[str, Any], path: str) -> Any:
 
 # --- ha-form ------------------------------------------------------------------------------------
 
+ATTENTION_OPTIONS = (
+    Option(ATTENTION_DEFAULT, "Default"),
+    Option(ATTENTION_NONE, "None"),
+    Option(ATTENTION_FLASH, "Flash"),
+    Option(ATTENTION_BRIGHTEN, "Brighten"),
+)
+
 LOOK_FIELDS: Schema = (
     Field("color", COLOR, "Colour", required=True),
     Field("brightness", NUMBER, "Brightness", minimum=1, maximum=100, integer=True, unit="%",
           slider=True, default=100),
     Field("effect", SELECT, "Effect", custom_value=True,
           options=(Option("none", "None"),)),
-    Field("flash", BOOLEAN, "Flash when it starts", default=False),
+    Field("attention", SELECT, "Attention when it starts", default=ATTENTION_NONE,
+          options=ATTENTION_OPTIONS,
+          description="Default: the light's own setting (House, Lights)."),
 )
 
 
@@ -614,7 +639,8 @@ def example_settings(schema: Schema) -> dict[str, Any]:
             case "condition":
                 one = [{"condition": "state", "entity_id": "binary_sensor.example", "state": "on"}]
             case "look":
-                one = {"color": [255, 128, 0], "brightness": 50, "effect": None, "flash": False}
+                one = {"color": [255, 128, 0], "brightness": 50, "effect": None,
+                       "attention": ATTENTION_NONE, "flash": False}
             case "objects":
                 one = [example_settings(fld.fields)]
             case _:  # pragma: no cover

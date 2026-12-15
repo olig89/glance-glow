@@ -251,6 +251,22 @@ async def test_save_existing_alert_replaces_it_in_place(hass: HomeAssistant, ent
     assert entry.options["alerts"][0]["id"] == "washer_abc123"  # stable on rename
 
 
+async def test_save_alert_keeps_attention_and_writes_flash_for_a_downgrade(
+        hass: HomeAssistant, entry, hass_ws_client) -> None:
+    client = await hass_ws_client(hass)
+    changed = {**ALERT, "looks": {
+        "needs_you": {"color": [0, 200, 80], "brightness": 80, "attention": "brighten"},
+        "heads_up": {"color": [255, 140, 0], "brightness": 60, "attention": "flash"},
+        "running": {"color": [0, 0, 255], "brightness": 40, "flash": True},  # an old page
+        "scheduled": {"color": [0, 90, 255], "brightness": 30, "attention": "default"}}}
+    result = await _ok(client, type=f"{DOMAIN}/save_alert", alert=changed)
+    assert result["ok"]
+    looks = entry.options["alerts"][0]["looks"]
+    assert {state: (look["attention"], look["flash"]) for state, look in looks.items()} == {
+        "needs_you": ("brighten", False), "heads_up": ("flash", True),
+        "running": ("flash", True), "scheduled": ("default", False)}
+
+
 async def test_bad_block_refused_with_a_field_path(hass: HomeAssistant, entry, hass_ws_client) -> None:
     client = await hass_ws_client(hass)
     before = dict(entry.options)

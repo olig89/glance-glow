@@ -7,7 +7,7 @@ decides each light among every alert: a Test wins outright, only live alerts cla
 the house list with something to show wins, and a light no live alert shows anything on is turned
 off (on the first evaluation after a start, only lights Glance Glow had lit).
 
-**Flash token.** A look with ``flash`` asks for a flash when its state starts. The claim carries a
+**Flash token.** A look whose attention is ``flash`` asks for a flash when its state starts. The claim carries a
 token naming the occurrence (the winning input, its key, the state and its ``since``), so the
 driver flashes once when it sees a new token: not again on the next evaluation, not when Night
 caps it, not when a snooze ends, not after a restart (the driver primes its cache then). A Test
@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, ClassVar
 
-from ..model import Claims, LookSet, Shown
+from ..model import ATTENTION_FLASH, Claims, LookSet, Shown
 from ..schema import ENTITY, NUMBER, Field
 from .base import BlockKind, EvalContext, Stage
 
@@ -66,7 +66,7 @@ class Light(BlockKind):
         looks = self.looks_for(shown)
         token = None
         if looks is not None and shown.looks is not None \
-                and any(look.flash for look in shown.looks.looks):
+                and any(look.attention == ATTENTION_FLASH for look in shown.looks.looks):
             token = flash_token(shown)
         lights = dict.fromkeys(self.settings["lights"])  # ordered, without repeats
         return tuple(self.claim(ctx, light, looks, token) for light in lights)

@@ -36,7 +36,7 @@ def test_modes() -> None:
 
 
 def test_look_round_trip_and_caps() -> None:
-    look = Look((10, 20, 30), 80, "pulse", True)
+    look = Look((10, 20, 30), 80, "pulse", "flash")
     assert Look.from_dict(look.to_dict()) == look
     assert look.capped(20).brightness == 20
     assert look.capped(90) is look
@@ -109,3 +109,45 @@ def test_effects_and_events() -> None:
     assert effect.dry_run is False
     event = CalendarEvent("Paper", date(2026, 12, 2), date(2026, 12, 3), all_day=True)
     assert event.all_day
+
+
+# --- GG-26a1: attention on looks -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("stored", "attention"), [
+    ({"color": [1, 2, 3]}, "none"),  # 0.1, flash missing
+    ({"color": [1, 2, 3], "flash": False}, "none"),
+    ({"color": [1, 2, 3], "flash": True}, "flash"),
+    ({"color": [1, 2, 3], "flash": False, "attention": "brighten"}, "brighten"),
+    ({"color": [1, 2, 3], "flash": False, "attention": "default"}, "default"),
+    ({"color": [1, 2, 3], "flash": True, "attention": "none"}, "none"),  # attention wins
+    ({"color": [1, 2, 3], "flash": True, "attention": "sparkle"}, "flash"),  # a newer value
+])
+def test_look_attention_migrates_from_flash(stored, attention) -> None:
+    assert Look.from_dict(stored).attention == attention
+
+
+def test_look_attention_defaults_to_none() -> None:
+    assert Look((1, 2, 3)).attention == "none"
+    assert all(look.attention == "none" for look in DEFAULT_LOOKS.values())
+
+
+@pytest.mark.parametrize("attention", ["none", "flash", "brighten", "default"])
+def test_look_writes_flash_for_a_downgrade(attention) -> None:
+    look = Look((1, 2, 3), 50, None, attention)
+    stored = look.to_dict()
+    assert stored["attention"] == attention
+    assert stored["flash"] is (attention == "flash")  # what 0.1 reads
+    assert Look.from_dict(stored) == look
+
+
+def test_an_old_alert_round_trips_with_its_flash() -> None:
+    old = {"id": "a_1", "name": "A", "looks": {
+        "needs_you": {"color": [255, 0, 0], "brightness": 100, "effect": None, "flash": True},
+        "heads_up": {"color": [255, 140, 0], "brightness": 60, "effect": None, "flash": False}},
+        "blocks": [], "button": None}
+    alert = Alert.from_dict(old)
+    assert alert.looks[AlertState.NEEDS_YOU].attention == "flash"
+    assert alert.looks[AlertState.HEADS_UP].attention == "none"
+    stored = alert.to_dict()["looks"]
+    assert stored["needs_you"]["flash"] is True and stored["heads_up"]["flash"] is False
