@@ -26,8 +26,10 @@
   a dim white look (resting level, then the cap) for it. ``async_try`` plays a light's attention
   once with its saved settings (the page's **Try**).
 - Calls per light are awaited, a few at a time.
-- **Room Routines guard**: a light a Room Routines room controls is never sent to; a repair issue
-  names it (``adapters/room_routines.py``).
+- **Room Routines guard**: a light a Room Routines room controls (power circuits included) is
+  never sent to, nor flashed or tried; a repair issue names it and suggests the Room Routines
+  light block. The rooms come from ``RoomRoutines.room_lights()`` (``get_rooms``, or Room
+  Routines' private options before 0.18.0), the last known set while Room Routines reloads.
 """
 
 from __future__ import annotations
@@ -119,7 +121,7 @@ class LightDriver(OutputDriver):
 
     async def async_apply(self, decision: Decision, lit: Collection[str], restart: bool,
                           claimed: Collection[str] = ()) -> Collection[str]:
-        guarded = room_routines_lights(self.hass)
+        guarded = self._guarded()
         update_issue(self.hass, guarded & (set(claimed) | set(decision)))
         jobs: list[tuple[str, Any]] = []  # (light, its send)
         for target, claim in decision.items():
@@ -156,7 +158,7 @@ class LightDriver(OutputDriver):
     async def async_flash(self, targets: Iterable[str], cap: int | None = None) -> None:
         """Press feedback: each light's own attention on its current look (a dim white look on
         a dark one), capped by ``cap`` (the pressed alert's, e.g. Night's)."""
-        guarded = room_routines_lights(self.hass)
+        guarded = self._guarded()
         await asyncio.gather(*(self._async_feedback(t, cap) for t in dict.fromkeys(targets)
                                if t not in guarded))
 
@@ -166,10 +168,16 @@ class LightDriver(OutputDriver):
         (nothing played) for a light whose attention is none, a Room Routines light, or one
         that is unavailable."""
         style = self.house_lights().get(target, NO_LIGHT_SETTINGS).attention
-        if style == ATTENTION_NONE or target in room_routines_lights(self.hass) \
+        if style == ATTENTION_NONE or target in self._guarded() \
                 or self._available(target) is None:
             return False
         return await self._async_feedback(target, None, style)
+
+    def _guarded(self) -> frozenset[str]:
+        """Every light a Room Routines room controls: never written by this driver."""
+        if self.room_routines is not None:
+            return self.room_routines.room_lights()
+        return room_routines_lights(self.hass)  # a driver used without a runtime
 
     async def async_stop(self) -> None:
         self._stopped = True
@@ -413,7 +421,7 @@ class LightDriver(OutputDriver):
                                     "glance_glow light returned")
 
     async def _async_resend(self, target: str, light: _Light) -> None:
-        if self._stopped or target in room_routines_lights(self.hass):
+        if self._stopped or target in self._guarded():
             return
         if await self._async_send(target, light, play=False):
             self.request_evaluation()  # the runtime records what is lit now
