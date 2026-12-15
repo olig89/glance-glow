@@ -37,7 +37,7 @@ jobs:
       - name: sidebar page JavaScript parses
         run: node --check custom_components/glance_glow/www/glance-glow-panel.js
       - name: sidebar page tests
-        run: node --test tests/page/
+        run: node --test tests/page/*.test.mjs
 
   ha:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
