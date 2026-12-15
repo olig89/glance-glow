@@ -1,0 +1,13 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Glance Glow",
+        "description": "Small lights that show what needs doing. After this step, set up alerts on the Glance Glow page in the sidebar."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Glance Glow is already set up. Add alerts on its page in the sidebar."
+    }
+  }
+}
