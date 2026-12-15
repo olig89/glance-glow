@@ -72,6 +72,7 @@ from .const import (
     alert_id_of,
     unique_id,
 )
+from .core.blocks.light import migrate_scales
 from .core.catalogue import Catalogue, default_catalogue
 from .core.engine import AlertResult, Engine, EngineInput, EngineResult
 from .core.model import (
@@ -89,6 +90,7 @@ from .core.model import (
     RunAction,
     Shown,
     TestOverride,
+    lights_from_dict,
 )
 from .core.state import RuntimeState
 from .drivers import OutputDriver, driver_classes
@@ -132,10 +134,12 @@ def now() -> datetime:
     return dt_util.now()
 
 
-def house_from_options(options: Mapping[str, Any]) -> House:
+def house_from_options(options: Mapping[str, Any], log_migration: bool = False) -> House:
     """The house as stored in the entry's options. Settings stay as stored: the catalogue
     validates each block when it builds it (a block that no longer validates is reported and
-    skipped, never a failed setup). An alert that doesn't parse at all is skipped and logged."""
+    skipped, never a failed setup). An alert that doesn't parse at all is skipped and logged.
+    0.1's per-block brightness scales become the lights' resting levels (``migrate_scales``;
+    stored at the next save); ``log_migration`` logs the lights two blocks disagreed on."""
     alerts: list[Alert] = []
     for raw in options.get("alerts") or ():
         try:
@@ -153,7 +157,13 @@ def house_from_options(options: Mapping[str, Any]) -> House:
         snooze = int(options.get("default_snooze_minutes", snooze))
     except (TypeError, ValueError):
         _LOGGER.error("Ignoring an unreadable default snooze length")
-    return House(tuple(alerts), tuple(blocks), snooze)
+    house = House(alerts=tuple(alerts), house_blocks=tuple(blocks), default_snooze_minutes=snooze,
+                  lights=lights_from_dict(options.get("lights")))
+    house, warnings = migrate_scales(house)
+    if log_migration:
+        for warning in warnings:
+            _LOGGER.warning(warning)
+    return house
 
 
 @dataclass(frozen=True)
@@ -183,7 +193,7 @@ class GlanceGlowRuntime:
         self.entry = entry
         self.catalogue = catalogue or default_catalogue()
         self.engine = Engine(self.catalogue)
-        self.house = house_from_options(entry.options)
+        self.house = house_from_options(entry.options, log_migration=True)
         self.state = RuntimeState()
         self.results: dict[str, AlertResult] = {}
         # The one link with Room Routines (its rooms, and holds on their lights), for the drivers.
@@ -362,7 +372,7 @@ class GlanceGlowRuntime:
         async with self._lock:
             if self._stopped:
                 return
-            self.house = house_from_options(options)
+            self.house = house_from_options(options, log_migration=True)
             self._prune_runtime()
             await self.actions.async_prune(configured_action_keys(self.catalogue, self.house))
             await self._async_update_adapters()

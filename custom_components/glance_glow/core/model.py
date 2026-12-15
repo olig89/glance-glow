@@ -86,6 +86,57 @@ def attention_from(data: Mapping[str, Any]) -> str:
     return ATTENTION_FLASH if data.get("flash") is True else ATTENTION_NONE
 
 
+# A light's own settings (``House.lights``): its resting level scales every look's brightness;
+# its attention is what a look's ``default`` means; brighten shows ``brighten_level`` for
+# ``brighten_seconds``. A light with no entry: resting 100, attention none.
+RESTING_LEVEL_RANGE = (1, 100)
+BRIGHTEN_SECONDS_RANGE = (1, 30)
+BRIGHTEN_LEVEL_RANGE = (1, 100)
+
+
+@dataclass(frozen=True)
+class LightSettings:
+    resting_level: int = 100
+    attention: str = ATTENTION_NONE
+    brighten_seconds: int = 3
+    brighten_level: int = 100
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"resting_level": self.resting_level, "attention": self.attention,
+                "brighten_seconds": self.brighten_seconds, "brighten_level": self.brighten_level}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LightSettings:
+        """As stored (validated on save). A value that is missing or out of range takes the
+        default, so one odd value never stops the house from loading."""
+        default = cls()
+
+        def number(key: str, bounds: tuple[int, int], fallback: int) -> int:
+            value = data.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or value != int(value) or not bounds[0] <= value <= bounds[1]:
+                return fallback
+            return int(value)
+
+        attention = data.get("attention")
+        return cls(
+            resting_level=number("resting_level", RESTING_LEVEL_RANGE, default.resting_level),
+            attention=attention if attention in LIGHT_ATTENTIONS else default.attention,
+            brighten_seconds=number("brighten_seconds", BRIGHTEN_SECONDS_RANGE,
+                                    default.brighten_seconds),
+            brighten_level=number("brighten_level", BRIGHTEN_LEVEL_RANGE, default.brighten_level),
+        )
+
+    def brighten_pct(self, resting: int, cap: int | None) -> int:
+        """The brightness a brighten shows: the brighten level, at most twice the alert's cap
+        (Night) when there is one, and never below the look's resting brightness."""
+        level = self.brighten_level if cap is None else min(self.brighten_level, 2 * cap)
+        return max(min(level, 100), resting)
+
+
+NO_LIGHT_SETTINGS = LightSettings()
+
+
 @dataclass(frozen=True)
 class Look:
     """How a state shows on a light: colour, brightness (1-100 %), an effect, and the attention
@@ -259,8 +310,10 @@ class Shown:
 class Claim:
     """An output's claim on one target. ``looks`` None = the target should be off. ``priority`` is
     the alert's place in the house list (0 first); ``live`` is False for a log_only alert (it never
-    takes a target from a live one). ``flash_token`` changes when a flash is due. ``test`` marks a
-    Test override's claim (live, priority -1: it wins its targets in any mode)."""
+    takes a target from a live one). ``flash_token`` changes when the attention is due (a new
+    occurrence); ``attention`` says what to play then (``flash`` or ``brighten``: to
+    ``brighten_pct`` for ``brighten_seconds``, then the looks). ``test`` marks a Test override's
+    claim (live, priority -1: it wins its targets in any mode)."""
 
     output_kind: str
     target: str
@@ -270,6 +323,9 @@ class Claim:
     live: bool = True
     flash_token: str | None = None
     test: bool = False
+    attention: str = ATTENTION_NONE
+    brighten_pct: int | None = None
+    brighten_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -447,20 +503,30 @@ DEFAULT_SNOOZE_MINUTES = 60
 @dataclass(frozen=True)
 class House:
     """Everything configured: alerts in order (first wins a shared light), house blocks (used by
-    every alert that has no block of that kind), and the default snooze length."""
+    every alert that has no block of that kind), the default snooze length, and each light's own
+    settings (``lights``, by entity id; entries for lights that no longer exist are kept).
+
+    Change a house with ``dataclasses.replace``, never by rebuilding it from its fields: a field
+    added later (as ``lights`` was) must survive every save."""
 
     alerts: tuple[Alert, ...] = ()
     house_blocks: tuple[BlockConfig, ...] = ()
     default_snooze_minutes: int = DEFAULT_SNOOZE_MINUTES
+    lights: Mapping[str, LightSettings] = field(default_factory=dict)
 
     def alert(self, alert_id: str) -> Alert | None:
         return next((a for a in self.alerts if a.id == alert_id), None)
+
+    def light(self, entity_id: str) -> LightSettings:
+        """A light's settings; a light with no entry: resting 100, attention none."""
+        return self.lights.get(entity_id, NO_LIGHT_SETTINGS)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "alerts": [alert.to_dict() for alert in self.alerts],
             "house_blocks": [block.to_dict() for block in self.house_blocks],
             "default_snooze_minutes": self.default_snooze_minutes,
+            "lights": {entity_id: s.to_dict() for entity_id, s in self.lights.items()},
         }
 
     @classmethod
@@ -469,7 +535,16 @@ class House:
             alerts=tuple(Alert.from_dict(a) for a in data.get("alerts", ())),
             house_blocks=tuple(BlockConfig.from_dict(b) for b in data.get("house_blocks", ())),
             default_snooze_minutes=int(data.get("default_snooze_minutes", DEFAULT_SNOOZE_MINUTES)),
+            lights=lights_from_dict(data.get("lights")),
         )
+
+
+def lights_from_dict(data: Any) -> dict[str, LightSettings]:
+    """``House.lights`` as stored. Entries that aren't a mapping are skipped."""
+    if not isinstance(data, Mapping):
+        return {}
+    return {str(entity_id): LightSettings.from_dict(raw) for entity_id, raw in data.items()
+            if isinstance(raw, Mapping)}
 
 
 def _plain(value: Any) -> Any:

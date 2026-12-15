@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -39,7 +40,14 @@ from homeassistant.util import dt as dt_util
 from .adapters.conditions import async_alert_condition_errors, async_validation_error
 from .const import DOMAIN, EVENT_LOGBOOK, SIGNAL_UPDATE, VERSION
 from .core.blocks.base import Stage, UnknownBlock
-from .core.catalogue import MAX_SNOOZE_MINUTES, MIN_SNOOZE_MINUTES, Catalogue, default_catalogue
+from .core.blocks.light import light_targets, migrate_scales
+from .core.catalogue import (
+    MAX_SNOOZE_MINUTES,
+    MIN_SNOOZE_MINUTES,
+    Catalogue,
+    default_catalogue,
+    parse_lights,
+)
 from .core.model import (
     DEFAULT_LOOKS,
     DEFAULT_SNOOZE_MINUTES,
@@ -106,7 +114,9 @@ def _entry(hass: HomeAssistant) -> ConfigEntry | None:
 
 
 def _house(entry: ConfigEntry) -> House:
-    return House.from_dict(entry.options)
+    """The stored house, with 0.1's per-block scales as the lights' resting levels (so the page
+    shows them, and the next save stores them)."""
+    return migrate_scales(House.from_dict(entry.options))[0]
 
 
 def _runtime(entry: ConfigEntry) -> GlanceGlowRuntime | None:
@@ -221,6 +231,9 @@ def snapshot(hass: HomeAssistant, admin: bool) -> dict[str, Any]:
             "house_blocks": [b.to_dict() for b in house.house_blocks],
             "blocks": _block_status(cat, house.house_blocks),
             "default_snooze_minutes": house.default_snooze_minutes,
+            "lights": {light: s.to_dict() for light, s in house.lights.items()},
+            # Every light an alert's Light block uses, in house order (the Lights list).
+            "light_targets": light_targets(house),
         }
     return out
 
@@ -308,10 +321,18 @@ def _entity_ids(schema: Schema, settings: Mapping[str, Any]) -> list[str]:
 def ws_look_capabilities(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
                          msg: dict[str, Any]) -> None:
     """What the outputs among ``blocks`` (an alert's, as being edited) offer the look editor:
-    per output its kind's ``look_capabilities``, and every effect any of them offers."""
+    per output its kind's ``look_capabilities``, every effect any of them offers, and the house
+    settings of every light they name (``lights``: what a look's *Default* attention does
+    there; a light with no entry shows the defaults)."""
     cat = catalogue(hass)
+    entry = _entry(hass)
+    try:
+        house = _house(entry) if entry is not None else House()
+    except (KeyError, TypeError, ValueError):
+        house = House()
     outputs: list[dict[str, Any]] = []
     effects: list[str] = []
+    lights: dict[str, Any] = {}
     for raw in msg["blocks"]:
         kind = cat.get(str(raw.get("kind") or ""))
         if kind is None or Stage.OUTPUT not in kind.stages:
@@ -321,6 +342,8 @@ def ws_look_capabilities(hass: HomeAssistant, connection: websocket_api.ActiveCo
         for entity_id in _entity_ids(kind.schema, settings):
             if (state := hass.states.get(entity_id)) is not None:
                 states[entity_id] = {**state.attributes, "state": state.state}
+            if entity_id.startswith("light."):
+                lights[entity_id] = house.light(entity_id).to_dict()
         try:
             capabilities = kind.look_capabilities(settings, states)
         except Exception:  # noqa: BLE001 - one block's failure leaves the editor usable
@@ -328,7 +351,7 @@ def ws_look_capabilities(hass: HomeAssistant, connection: websocket_api.ActiveCo
         outputs.append({"block_id": raw.get("id"), "kind": kind.kind,
                         "capabilities": capabilities})
         effects += [e for e in capabilities.get("effects") or () if e not in effects]
-    connection.send_result(msg["id"], {"effects": effects, "outputs": outputs})
+    connection.send_result(msg["id"], {"effects": effects, "outputs": outputs, "lights": lights})
 
 
 # ---- saving ----------------------------------------------------------------------------------
@@ -429,7 +452,7 @@ async def ws_save_alert(hass: HomeAssistant, connection: websocket_api.ActiveCon
         alerts = tuple(alert if a.id == alert_id else a for a in house.alerts)
     else:
         alerts = (*house.alerts, alert)
-    _save(hass, entry, House(alerts, house.house_blocks, house.default_snooze_minutes))
+    _save(hass, entry, replace(house, alerts=alerts))
     connection.send_result(msg["id"], {"ok": True, "alert": alert.to_dict()})
 
 
@@ -451,7 +474,7 @@ def ws_remove_alert(hass: HomeAssistant, connection: websocket_api.ActiveConnect
         _refused(connection, msg, _Refused("unknown_alert", "That alert no longer exists"))
         return
     alerts = tuple(a for a in house.alerts if a.id != msg["alert_id"])
-    _save(hass, entry, House(alerts, house.house_blocks, house.default_snooze_minutes))
+    _save(hass, entry, replace(house, alerts=alerts))
     connection.send_result(msg["id"], {"ok": True})
 
 
@@ -477,8 +500,7 @@ def ws_reorder(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
             "invalid_order", "The list of alerts changed meanwhile; try again"))
         return
     by_id = {a.id: a for a in house.alerts}
-    _save(hass, entry, House(tuple(by_id[i] for i in order), house.house_blocks,
-                             house.default_snooze_minutes))
+    _save(hass, entry, replace(house, alerts=tuple(by_id[i] for i in order)))
     connection.send_result(msg["id"], {"ok": True})
 
 
@@ -486,13 +508,17 @@ def ws_reorder(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
     vol.Required("type"): f"{DOMAIN}/save_house",
     vol.Required("house_blocks"): [dict],
     vol.Required("default_snooze_minutes"): vol.Any(int, float),
+    vol.Optional("lights"): dict,
 })
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_save_house(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
                         msg: dict[str, Any]) -> None:
-    """The house blocks (used by every alert without a block of their kind) and the default
-    snooze. Error paths: ``house_blocks[0].when``, ``default_snooze_minutes``."""
+    """The house blocks (used by every alert without a block of their kind), the default
+    snooze and, when given, every light's own settings (``lights``: the whole list, orphans
+    included; without it the stored list is kept). Error paths: ``house_blocks[0].when``,
+    ``default_snooze_minutes``, ``lights[light.x].resting_level``. A light Home Assistant doesn't
+    know never blocks the save: it comes back in ``warnings``."""
     try:
         entry = _need_entry(hass)
         house = _need_house(entry)
@@ -515,6 +541,10 @@ async def ws_save_house(hass: HomeAssistant, connection: websocket_api.ActiveCon
     if snooze != int(snooze) or not MIN_SNOOZE_MINUTES <= snooze <= MAX_SNOOZE_MINUTES:
         errors.append(FieldError("default_snooze_minutes",
                                  f"must be {MIN_SNOOZE_MINUTES}-{MAX_SNOOZE_MINUTES} minutes"))
+    lights = None
+    if "lights" in msg:
+        lights, light_errors = parse_lights(msg["lights"])
+        errors += light_errors
     if not errors:
         errors = await _house_block_condition_errors(hass, cat, blocks)
         errors += await async_action_errors(hass, cat, blocks, "house_blocks")
@@ -526,8 +556,14 @@ async def ws_save_house(hass: HomeAssistant, connection: websocket_api.ActiveCon
     except _Refused as err:
         _refused(connection, msg, err)
         return
-    _save(hass, entry, House(house.alerts, blocks, int(snooze)))
-    connection.send_result(msg["id"], {"ok": True})
+    changed = replace(house, house_blocks=blocks, default_snooze_minutes=int(snooze))
+    if lights is not None:
+        changed = replace(changed, lights=lights)
+    _save(hass, entry, changed)
+    warnings = [FieldError(f"lights[{light}]", "Home Assistant doesn't know this light")
+                for light in changed.lights if hass.states.get(light) is None]
+    connection.send_result(msg["id"], {"ok": True,
+                                       "warnings": [w.to_dict() for w in warnings]})
 
 
 # ---- the running house -------------------------------------------------------------------------
