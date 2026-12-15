@@ -50,6 +50,7 @@ class RecordingDriver(OutputDriver):
         super().__init__(hass)
         self.sends: list[tuple[str, Any, bool, bool]] = []  # target, looks, flash, restart
         self.flashes: list[list[str]] = []
+        self.caps: list[int | None] = []  # the cap given with each press feedback
         self.sent: dict[str, tuple[Any, str | None]] = {}
         self.applies: list[bool] = []  # the restart flag of every decision handed over
         self.stopped = False
@@ -74,8 +75,9 @@ class RecordingDriver(OutputDriver):
                 now_lit.add(target)
         return now_lit
 
-    async def async_flash(self, targets: Iterable[str]) -> None:
+    async def async_flash(self, targets: Iterable[str], cap: int | None = None) -> None:
         self.flashes.append(list(targets))
+        self.caps.append(cap)
 
     async def async_stop(self) -> None:
         self.stopped = True

@@ -6,16 +6,25 @@
 - **Leaving an effect**: when the light shows an effect (or we last sent one) and the new look has
   none, send the light's "no effect" entry (``off`` or ``None``, whichever its ``effect_list``
   has), else turn it off and on.
-- **Flash** (a new flash token): ``flash: short`` with the look if the light supports
-  ``LightEntityFeature.FLASH`` (the look is sent again once the flash is over), else a quick
-  off-on, then the look. **After a restart** the first decisions only prime the tokens: no flash.
+- **Attention** (a new flash token; the claim's ``attention`` says which):
+  - ``flash``: ``flash: short`` with the look if the light supports ``LightEntityFeature.FLASH``
+    (the look is sent again once the flash is over), else a quick off-on, then the look;
+  - ``brighten``: the first look at the claim's ``brighten_pct``, then the resting look after
+    its ``brighten_seconds`` (a newer token, or any other change, cancels the wait);
+  - ``none``: the look only.
+  **After a restart** the first decisions only prime the tokens: nothing plays.
 - **Only changes are sent** (diff key: the looks and the flash token). The last-sent record, the
   token and the lit status change only after a call succeeds; a failed call is logged once per
   light per hour and retried on the next evaluation, or when the light returns.
 - A light that is unavailable (or missing) isn't sent to; when it comes back from
   ``unavailable`` its current look is sent again.
-- A LookSet of several looks alternates: one timer per light while needed (resumed after a press
-  flash).
+- A LookSet of several looks alternates: one timer per light while needed. Alternation waits
+  while a flash or a brighten settles, and starts again from the first look after it.
+- **Press feedback** (``async_flash``) plays each light's own attention (House, Lights) on its
+  current look: a brighten (to the light's brighten level, at most twice the alert's cap), or a
+  flash for ``flash`` and ``none`` alike (a press always confirms). A light showing nothing gets
+  a dim white look (resting level, then the cap) for it. ``async_try`` plays a light's attention
+  once with its saved settings (the page's **Try**).
 - Calls per light are awaited, a few at a time.
 - **Room Routines guard**: a light a Room Routines room controls is never sent to; a repair issue
   names it (``adapters/room_routines.py``).
@@ -26,7 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
@@ -45,13 +54,21 @@ from homeassistant.util import dt as dt_util
 
 from ..adapters.room_routines import room_routines_lights, update_issue
 from ..core.arbitration import Decision
-from ..core.model import Look, LookSet
+from ..core.model import (
+    ATTENTION_BRIGHTEN,
+    ATTENTION_FLASH,
+    ATTENTION_NONE,
+    NO_LIGHT_SETTINGS,
+    Look,
+    LookSet,
+)
 from . import OutputDriver
 
 _LOGGER = logging.getLogger(__package__)
 
 PARALLEL = 3  # calls in flight at once
 FLASH_SETTLE = 2.5  # seconds: the look is sent again after a flash: short
+BRIGHTEN_SECONDS = 3.0  # a brighten claim without its own time (never in practice)
 OFF_ON_PAUSE = 0.3  # seconds between off and on (a flash without FLASH, leaving an effect)
 FAIL_LOG_EVERY = timedelta(hours=1)
 NO_EFFECT_NAMES = frozenset({"off", "none"})
@@ -66,6 +83,9 @@ def _has_effect(value: Any) -> bool:
 class _Light:
     desired: LookSet | None = None
     desired_token: str | None = None
+    attention: str = ATTENTION_NONE  # what the desired claim plays on a new token
+    brighten_pct: int | None = None
+    brighten_seconds: float | None = None
     decided: bool = False  # the arbitration has decided this light at least once
     sent: tuple[LookSet | None, str | None] | None = None  # last successful send
     token: str | None = None  # last flash token flashed (or primed)
@@ -106,17 +126,20 @@ class LightDriver(OutputDriver):
             light = self._lights.setdefault(target, _Light())
             light.desired = claim.looks if claim is not None else None
             light.desired_token = claim.flash_token if claim is not None else None
+            light.attention = claim.attention if claim is not None else ATTENTION_NONE
+            light.brighten_pct = claim.brighten_pct if claim is not None else None
+            light.brighten_seconds = claim.brighten_seconds if claim is not None else None
             light.decided = True
             if restart:
-                light.token = light.desired_token  # prime: no flash after a restart
+                light.token = light.desired_token  # prime: nothing plays after a restart
             if target in guarded:
                 _LOGGER.debug("Not sending to %s: a Room Routines room controls it", target)
                 continue
             if light.sent == (light.desired, light.desired_token):
                 continue
-            flash = (not restart and light.desired is not None
-                     and light.desired_token is not None and light.desired_token != light.token)
-            jobs.append((target, self._async_send(target, light, flash)))
+            play = (not restart and light.desired is not None
+                    and light.desired_token is not None and light.desired_token != light.token)
+            jobs.append((target, self._async_send(target, light, play)))
         await asyncio.gather(*(job for _, job in jobs))
         # Lit = what the last successful send to each light left it showing (a light sent to
         # again on its return counts too); lights never sent to keep their stored status.
@@ -130,11 +153,23 @@ class LightDriver(OutputDriver):
         self._watch()
         return now_lit
 
-    async def async_flash(self, targets: Iterable[str]) -> None:
-        """Press feedback: flash each light's current look (a dim white blink on a dark one)."""
+    async def async_flash(self, targets: Iterable[str], cap: int | None = None) -> None:
+        """Press feedback: each light's own attention on its current look (a dim white look on
+        a dark one), capped by ``cap`` (the pressed alert's, e.g. Night's)."""
         guarded = room_routines_lights(self.hass)
-        await asyncio.gather(*(self._async_feedback(t) for t in dict.fromkeys(targets)
+        await asyncio.gather(*(self._async_feedback(t, cap) for t in dict.fromkeys(targets)
                                if t not in guarded))
+
+    async def async_try(self, target: str) -> bool:
+        """The page's **Try**: play the light's attention once with its saved settings, on its
+        current look (a dim white look on a dark one), then back to what it should show. False
+        (nothing played) for a light whose attention is none, a Room Routines light, or one
+        that is unavailable."""
+        style = self.house_lights().get(target, NO_LIGHT_SETTINGS).attention
+        if style == ATTENTION_NONE or target in room_routines_lights(self.hass) \
+                or self._available(target) is None:
+            return False
+        return await self._async_feedback(target, None, style)
 
     async def async_stop(self) -> None:
         self._stopped = True
@@ -152,8 +187,9 @@ class LightDriver(OutputDriver):
             return None
         return state
 
-    async def _async_send(self, target: str, light: _Light, flash: bool) -> bool:
-        """Send the light's desired look (with a flash). True when it went through."""
+    async def _async_send(self, target: str, light: _Light, play: bool) -> bool:
+        """Send the light's desired look (playing its attention when ``play``: a new token).
+        True when it went through."""
         state = self._available(target)
         if state is None:
             _LOGGER.debug("%s is unavailable: sent when it comes back", target)
@@ -167,13 +203,20 @@ class LightDriver(OutputDriver):
                     light.effect = None
                 else:
                     first = looks.looks[0]
-                    if flash and self._supports_flash(state):
+                    style = light.attention if play else ATTENTION_NONE
+                    if style == ATTENTION_BRIGHTEN:
+                        bright = replace(first, brightness=light.brighten_pct or first.brightness)
+                        await self._async_send_look(target, bright, state, light)
+                        light.settle = async_call_later(
+                            self.hass, light.brighten_seconds or BRIGHTEN_SECONDS,
+                            self._settled(target))
+                    elif style == ATTENTION_FLASH and self._supports_flash(state):
                         await self._call("turn_on", {**self._look_data(target, first, state,
                                                                         light), "flash": "short"})
                         light.settle = async_call_later(self.hass, FLASH_SETTLE,
                                                         self._settled(target))
                     else:
-                        if flash:
+                        if style == ATTENTION_FLASH:
                             await self._call("turn_off", {"entity_id": target})
                             await asyncio.sleep(OFF_ON_PAUSE)
                         await self._async_send_look(target, first, state, light)
@@ -186,7 +229,8 @@ class LightDriver(OutputDriver):
         light.failed_logged = None
         if looks is not None and len(looks.looks) > 1:
             light.alternate_index = 0
-            self._schedule_alternation(target, light, looks)
+            if light.settle is None:  # else the settle starts it (after the flash or brighten)
+                self._schedule_alternation(target, light, looks)
         return True
 
     def _look_data(self, target: str, look: Look, state: State, light: _Light) -> dict[str, Any]:
@@ -241,16 +285,28 @@ class LightDriver(OutputDriver):
 
     # --- flashes, alternation, settling --------------------------------------------------------
 
-    async def _async_feedback(self, target: str) -> None:
-        light = self._lights.get(target) or _Light()
+    async def _async_feedback(self, target: str, cap: int | None,
+                              style: str | None = None) -> bool:
+        """Play ``style`` (default: the light's own attention; ``none`` flashes, since a press
+        always confirms) on the light's current look, then back to what it should show. True
+        when it went through."""
+        light = self._lights.setdefault(target, _Light())
         state = self._available(target)
         if state is None:
-            return
-        look = light.desired.looks[0] if light.desired is not None else FEEDBACK_LOOK
+            return False
+        settings = self.house_lights().get(target, NO_LIGHT_SETTINGS)
+        style = style or settings.attention
+        if light.desired is not None:
+            look = light.desired.looks[0]
+        else:
+            look = FEEDBACK_LOOK.scaled(settings.resting_level / 100).capped(cap)
         light.cancel_timers()
         try:
             async with self._semaphore:
-                if self._supports_flash(state):
+                if style == ATTENTION_BRIGHTEN:
+                    bright = replace(look, brightness=settings.brighten_pct(look.brightness, cap))
+                    await self._async_send_look(target, bright, state, light)
+                elif self._supports_flash(state):
                     await self._call("turn_on", {**self._look_data(target, look, state, light),
                                                  "flash": "short"})
                 else:
@@ -260,10 +316,14 @@ class LightDriver(OutputDriver):
                     await asyncio.sleep(OFF_ON_PAUSE)
         except Exception as err:  # noqa: BLE001
             self._failed(target, light, err)
-            return
+            return False
         # Back to what it should show.
-        light.settle = async_call_later(self.hass, FLASH_SETTLE if self._supports_flash(state)
-                                        else 0, self._settled(target))
+        if style == ATTENTION_BRIGHTEN:
+            wait = float(settings.brighten_seconds)
+        else:
+            wait = FLASH_SETTLE if self._supports_flash(state) else 0
+        light.settle = async_call_later(self.hass, wait, self._settled(target))
+        return True
 
     def _settled(self, target: str) -> Callable[[datetime], None]:
         @callback
@@ -282,9 +342,11 @@ class LightDriver(OutputDriver):
         if self._stopped:
             return
         state = self._available(target)
-        if state is None or not light.decided:
+        if state is None:
             return
-        looks = light.desired
+        # A light no decision has reached yet (a Try or a press before the first apply) was
+        # dark as far as Glance Glow knows: it goes off again.
+        looks = light.desired if light.decided else None
         try:
             async with self._semaphore:
                 if looks is None:
@@ -353,5 +415,5 @@ class LightDriver(OutputDriver):
     async def _async_resend(self, target: str, light: _Light) -> None:
         if self._stopped or target in room_routines_lights(self.hass):
             return
-        if await self._async_send(target, light, flash=False):
+        if await self._async_send(target, light, play=False):
             self.request_evaluation()  # the runtime records what is lit now

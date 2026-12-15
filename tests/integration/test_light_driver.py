@@ -21,7 +21,7 @@ from custom_components.glance_glow import runtime as runtime_module
 from custom_components.glance_glow.adapters.room_routines import ISSUE_ID, room_routines_lights
 from custom_components.glance_glow.const import DOMAIN
 from custom_components.glance_glow.core.catalogue import Catalogue, discover_kinds
-from custom_components.glance_glow.core.model import Claim, Look, LookSet, Mode
+from custom_components.glance_glow.core.model import Claim, LightSettings, Look, LookSet, Mode
 from custom_components.glance_glow.core.state import AlertRuntime, RuntimeState
 from custom_components.glance_glow.drivers.light import LightDriver
 
@@ -77,8 +77,11 @@ async def driver(hass: HomeAssistant):
     await d.async_stop()
 
 
-def claim(target: str, looks: LookSet | None, token: str | None = None) -> Claim:
-    return Claim("light", target, "a", 0, looks, live=True, flash_token=token)
+def claim(target: str, looks: LookSet | None, token: str | None = None,
+          attention: str | None = None, **brighten: Any) -> Claim:
+    """A claim; a token plays a flash unless ``attention`` says otherwise."""
+    return Claim("light", target, "a", 0, looks, live=True, flash_token=token,
+                 attention=attention or ("flash" if token else "none"), **brighten)
 
 
 def on(target: str, look: Look, **extra: Any) -> tuple[str, dict[str, Any]]:
@@ -344,3 +347,185 @@ async def test_a_stopped_driver_sends_nothing_more(hass, lights, driver) -> None
     await driver._async_resend(L1, light)
     await driver._async_reassert(L1, light)
     assert lights.take() == []
+
+
+# --- GG-26b: brighten, alternation after a settle, press feedback per style, Try ---------------
+
+BRIGHT = {"attention": "brighten", "brighten_pct": 100, "brighten_seconds": 4.0}
+
+
+def tick(hass: HomeAssistant, freezer, seconds: float) -> None:
+    freezer.tick(timedelta(seconds=seconds))
+    async_fire_time_changed(hass)
+
+
+async def test_brighten_then_the_resting_look(hass, lights, driver, freezer) -> None:
+    lights.add(L1, flash=True)  # a flash feature changes nothing for a brighten
+    await driver.async_apply({L1: claim(L1, RED, "t1", **BRIGHT)}, (), False)
+    assert lights.take() == [on(L1, Look((255, 0, 0), 100))]
+    tick(hass, freezer, 3)
+    await hass.async_block_till_done()
+    assert lights.take() == []  # still bright
+    tick(hass, freezer, 1.5)
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, RED.looks[0])]  # back to resting
+    await driver.async_apply({L1: claim(L1, RED, "t1", **BRIGHT)}, (L1,), False)
+    assert lights.take() == []  # same token: once
+
+
+async def test_a_newer_token_mid_brighten(hass, lights, driver, freezer) -> None:
+    lights.add(L1, flash=True)
+    await driver.async_apply({L1: claim(L1, RED, "t1", **BRIGHT)}, (), False)
+    lights.take()
+    tick(hass, freezer, 2)
+    await hass.async_block_till_done()
+    await driver.async_apply({L1: claim(L1, GREEN, "t2", attention="flash")}, (L1,), False)
+    assert lights.take() == [on(L1, GREEN.looks[0], flash="short")]
+    tick(hass, freezer, 2.6)  # the flash settles; the brighten's return (at 4 s) never comes
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, GREEN.looks[0])]
+    tick(hass, freezer, 10)
+    await hass.async_block_till_done()
+    assert lights.take() == []
+
+
+async def test_none_sends_the_look_only(hass, lights, driver) -> None:
+    lights.add(L1, flash=True)
+    await driver.async_apply({L1: claim(L1, RED, "t1", attention="none")}, (), False)
+    assert lights.take() == [on(L1, RED.looks[0])]
+
+
+async def test_no_brighten_after_a_restart(hass, lights, driver, freezer) -> None:
+    lights.add(L1)
+    await driver.async_apply({L1: claim(L1, RED, "t1", **BRIGHT)}, (L1,), True)
+    assert lights.take() == [on(L1, RED.looks[0])]
+    tick(hass, freezer, 10)
+    await hass.async_block_till_done()
+    assert lights.take() == []
+    await driver.async_apply({L1: claim(L1, RED, "t1", **BRIGHT)}, (L1,), False)
+    assert lights.take() == []
+
+
+async def test_two_looks_wait_for_a_brighten_longer_than_the_period(hass, lights, driver,
+                                                                    freezer) -> None:
+    lights.add(L1)
+    both = LookSet((RED.looks[0], GREEN.looks[0]), period=3)
+    await driver.async_apply({L1: claim(L1, both, "t1", attention="brighten",
+                                        brighten_pct=100, brighten_seconds=7.0)}, (), False)
+    assert lights.take() == [on(L1, Look((255, 0, 0), 100))]
+    for _ in range(2):  # 6 s: no alternation while bright
+        tick(hass, freezer, 3)
+        await hass.async_block_till_done()
+        assert lights.take() == []
+    tick(hass, freezer, 1.5)
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, RED.looks[0])]  # resting, from the first look
+    for expected in (GREEN, RED):
+        tick(hass, freezer, 3)
+        await hass.async_block_till_done()
+        assert lights.take() == [on(L1, expected.looks[0])]
+
+
+async def test_alternation_waits_for_a_flash_to_settle(hass, lights, driver, freezer) -> None:
+    lights.add(L1, flash=True)
+    both = LookSet((RED.looks[0], GREEN.looks[0]), period=1.5)
+    await driver.async_apply({L1: claim(L1, both, "t1")}, (), False)
+    assert lights.take() == [on(L1, RED.looks[0], flash="short")]
+    tick(hass, freezer, 1.6)  # the period passes during the flash: nothing alternates yet
+    await hass.async_block_till_done()
+    assert lights.take() == []
+    tick(hass, freezer, 1.0)
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, RED.looks[0])]  # settled: from the first look
+    tick(hass, freezer, 1.5)
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, GREEN.looks[0])]
+
+
+def house_lights(driver: LightDriver, **lights_: LightSettings) -> None:
+    by_id = {f"light.{name}": settings for name, settings in lights_.items()}
+    driver.house_lights = lambda: by_id
+
+
+async def test_press_feedback_brightens_a_brighten_light(hass, lights, driver, freezer) -> None:
+    lights.add(L1)
+    house_lights(driver, indicator_1=LightSettings(attention="brighten", brighten_seconds=2,
+                                                   brighten_level=90))
+    await driver.async_apply({L1: claim(L1, RED)}, (), False)
+    lights.take()
+    await driver.async_flash([L1])
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, Look((255, 0, 0), 90))]
+    tick(hass, freezer, 2.1)
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, RED.looks[0])]
+
+
+async def test_press_feedback_flashes_for_flash_and_none(hass, lights, driver, freezer) -> None:
+    lights.add(L1, flash=True)
+    lights.add(L2, flash=True)
+    house_lights(driver, indicator_1=LightSettings(attention="flash"))  # L2: no entry, none
+    await driver.async_apply({L1: claim(L1, RED), L2: claim(L2, GREEN)}, (), False)
+    lights.take()
+    await driver.async_flash([L1, L2])
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, RED.looks[0], flash="short"),
+                             on(L2, GREEN.looks[0], flash="short")]
+
+
+async def test_press_feedback_at_night_on_a_dark_light(hass, lights, driver, freezer) -> None:
+    lights.add(L1)
+    lights.add(L2, flash=True)
+    house_lights(driver, indicator_1=LightSettings(attention="brighten", brighten_seconds=2),
+                 indicator_2=LightSettings(resting_level=50))
+    await driver.async_apply({L1: None, L2: None}, (), False)
+    lights.take()
+    await driver.async_flash([L1, L2], cap=10)
+    await hass.async_block_till_done()
+    dim = Look((255, 255, 255), 10)  # the dim white feedback look, capped by Night
+    calls = lights.take()
+    assert calls[0] == on(L1, Look((255, 255, 255), 20))  # brightened: at most twice the cap
+    assert [c for c in calls if c[1]["entity_id"] == L2] == [on(L2, dim, flash="short")]
+    tick(hass, freezer, 2.6)
+    await hass.async_block_till_done()
+    assert sorted(c[1]["entity_id"] for c in lights.take() if c[0] == "turn_off") == [L1, L2]
+
+
+async def test_try_plays_the_lights_attention_once(hass, lights, driver, freezer) -> None:
+    lights.add(L1)
+    lights.add(L2)
+    house_lights(driver, indicator_1=LightSettings(attention="brighten", brighten_seconds=3,
+                                                   brighten_level=70))
+    await driver.async_apply({L1: claim(L1, GREEN), L2: claim(L2, RED)}, (), False)
+    lights.take()
+    assert await driver.async_try(L1) is True
+    assert lights.take() == [on(L1, Look((0, 255, 0), 70))]
+    tick(hass, freezer, 3.1)
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, GREEN.looks[0])]
+    assert await driver.async_try(L2) is False  # attention none: nothing to play
+    assert lights.take() == []
+
+
+async def test_night_capped_brighten_through_the_runtime(hass: HomeAssistant, hass_storage,
+                                                         lights, real_driver, freezer) -> None:
+    lights.add(L1)
+    hass.states.async_set("input_boolean.a", "off")
+    options = house(alert("a", block("in", "stub_input", when=cond("input_boolean.a")),
+                          block("out", "light", lights=[L1]),
+                          block("night", "night", when=cond("input_boolean.night"), level=10)))
+    options["alerts"][0]["looks"] = {"needs_you": {"color": [255, 0, 0], "brightness": 80,
+                                                   "attention": "default"}}
+    options["lights"] = {L1: {"attention": "brighten", "brighten_seconds": 5,
+                              "brighten_level": 100}}
+    hass.states.async_set("input_boolean.night", "on")
+    stored(hass_storage, RuntimeState(alerts={"a": AlertRuntime(mode=Mode.LIVE)}))
+    entry = await setup_entry(hass, options)
+    lights.take()
+    hass.states.async_set("input_boolean.a", "on")
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, Look((255, 0, 0), 20))]  # twice the night level
+    tick(hass, freezer, 5.1)
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, Look((255, 0, 0), 10))]  # resting, capped
+    assert entry.runtime_data.house.light(L1).attention == "brighten"

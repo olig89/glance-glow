@@ -204,6 +204,7 @@ class GlanceGlowRuntime:
         for driver in self.drivers.values():
             driver.request_evaluation = self.async_request_evaluation
             driver.attach(self.room_routines)
+            driver.house_lights = lambda: self.house.lights
         self.actions = ActionRunner(hass)
         # Inputs from Home Assistant, kept by the adapters (from async_start).
         self.conditions: dict[str, ConditionAnswer] = {}
@@ -676,10 +677,11 @@ class GlanceGlowRuntime:
         by_kind: dict[str, list[str]] = {}
         for claim in alert_result.claims:
             by_kind.setdefault(claim.output_kind, []).append(claim.target)
+        cap = alert_result.shown.brightness_cap
         for kind, targets in by_kind.items():
             driver = self.drivers.get(kind)
             if driver is not None:
-                self.entry.async_create_task(self.hass, driver.async_flash(targets),
+                self.entry.async_create_task(self.hass, driver.async_flash(targets, cap),
                                              f"{DOMAIN} flash")
 
     # --- notifying -----------------------------------------------------------------------------
