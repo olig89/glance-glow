@@ -236,6 +236,7 @@ class GlanceGlowRuntime:
 
     async def async_start(self) -> None:
         await self._async_restore()
+        await self.room_routines.async_load()  # the last known room lights, for the guard
         self._prune_runtime()
         await self._async_remove_stale_entities()
         await self._async_start_adapters()

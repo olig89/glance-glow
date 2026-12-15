@@ -15,9 +15,11 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 import voluptuous as vol
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 DOMAIN = "room_routines"
 EVENT_ROOMS_CHANGED = f"{DOMAIN}_rooms_changed"
@@ -75,12 +77,22 @@ class FakeRoomRoutines:
                                      schema=vol.Schema({}),
                                      supports_response=SupportsResponse.ONLY)
         hass.config.components.add(DOMAIN)
+        # Its config entry, whose private options also list each room's lights.
+        self.entry = MockConfigEntry(domain=DOMAIN, options=self._options(),
+                                     state=ConfigEntryState.LOADED if set_up
+                                     else ConfigEntryState.NOT_LOADED)
+        self.entry.add_to_hass(hass)
+
+    def _options(self) -> dict[str, Any]:
+        return {"rooms": {k: {"name": v["name"], "lights": list(v["lights"])}
+                          for k, v in self.rooms.items()}}
 
     # --- the test's levers ------------------------------------------------------------------
 
     def unload(self) -> None:
         """Its entry unloads: get_rooms answers nothing, the actions refuse; the event fires."""
         self.set_up = False
+        self.entry.mock_state(self.hass, ConfigEntryState.NOT_LOADED)
         self.hass.bus.async_fire(EVENT_ROOMS_CHANGED)
 
     def load(self, rooms: Mapping[str, Mapping[str, Any]] | None = None) -> None:
@@ -88,6 +100,8 @@ class FakeRoomRoutines:
         if rooms is not None:
             self.rooms = {k: dict(v) for k, v in rooms.items()}
         self.set_up = True
+        self.entry.mock_state(self.hass, ConfigEntryState.LOADED)
+        self.hass.config_entries.async_update_entry(self.entry, options=self._options())
         self.hass.bus.async_fire(EVENT_ROOMS_CHANGED)
 
     def end_on_page(self, source: str) -> None:

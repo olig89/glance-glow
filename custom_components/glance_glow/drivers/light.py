@@ -121,6 +121,9 @@ class LightDriver(OutputDriver):
 
     async def async_apply(self, decision: Decision, lit: Collection[str], restart: bool,
                           claimed: Collection[str] = ()) -> Collection[str]:
+        rr = self.room_routines
+        if rr is not None and rr.present and not rr.refreshed:
+            await rr.async_refresh()  # Room Routines' rooms before the first send
         guarded = self._guarded()
         update_issue(self.hass, guarded & (set(claimed) | set(decision)))
         jobs: list[tuple[str, Any]] = []  # (light, its send)
@@ -136,6 +139,7 @@ class LightDriver(OutputDriver):
                 light.token = light.desired_token  # prime: nothing plays after a restart
             if target in guarded:
                 _LOGGER.debug("Not sending to %s: a Room Routines room controls it", target)
+                light.cancel_timers()  # no flash settling or alternation on a room light
                 continue
             if light.sent == (light.desired, light.desired_token):
                 continue
@@ -340,6 +344,8 @@ class LightDriver(OutputDriver):
             if light is None or self._stopped:
                 return
             light.settle = None
+            if target in self._guarded():
+                return
             self.hass.async_create_task(self._async_reassert(target, light),
                                         "glance_glow light settle")
 
@@ -347,7 +353,7 @@ class LightDriver(OutputDriver):
 
     async def _async_reassert(self, target: str, light: _Light) -> None:
         """Back to what the light should show (after a flash), and its alternation again."""
-        if self._stopped:
+        if self._stopped or target in self._guarded():
             return
         state = self._available(target)
         if state is None:
@@ -372,7 +378,7 @@ class LightDriver(OutputDriver):
         @callback
         def step(_now: datetime) -> None:
             light.alternate = None
-            if self._stopped or light.desired != looks:
+            if self._stopped or light.desired != looks or target in self._guarded():
                 return
             light.alternate_index = (light.alternate_index + 1) % len(looks.looks)
             self.hass.async_create_task(self._async_alternate(target, light, looks),
@@ -381,6 +387,8 @@ class LightDriver(OutputDriver):
         light.alternate = async_call_later(self.hass, looks.period, step)
 
     async def _async_alternate(self, target: str, light: _Light, looks: LookSet) -> None:
+        if target in self._guarded():
+            return
         state = self._available(target)
         if state is not None and light.desired == looks:
             try:

@@ -568,3 +568,35 @@ async def test_night_capped_brighten_through_the_runtime(hass: HomeAssistant, ha
     await hass.async_block_till_done()
     assert lights.take() == [on(L1, Look((255, 0, 0), 10))]  # resting, capped
     assert entry.runtime_data.house.light(L1).attention == "brighten"
+
+
+# --- GG-27: the guard at start, on reload and on timer paths ---------------------------------
+
+
+async def test_a_light_that_becomes_guarded_stops_its_timers(hass, lights, driver,
+                                                             freezer) -> None:
+    lights.add(L1, flash=True)
+    lights.add(L2)
+    fake = FakeRoomRoutines(hass, {"hall": room("Hall", ["light.other"])})
+    await driver.room_routines.async_refresh()
+    both = LookSet((RED.looks[0], GREEN.looks[0]), period=3)
+    await driver.async_apply({L1: claim(L1, RED, "t1"), L2: claim(L2, both)}, (), False)
+    lights.take()
+    fake.load({"hall": room("Hall", [L1, L2])})  # both join a room mid-flash / mid-alternation
+    await hass.async_block_till_done()
+    await driver.async_apply({L1: claim(L1, RED, "t1"), L2: claim(L2, both)}, (L1, L2), False)
+    for _ in range(4):
+        tick(hass, freezer, 3.1)
+        await hass.async_block_till_done()
+    assert lights.take() == []  # no settle re-send, no alternation
+
+
+async def test_the_first_apply_waits_for_room_routines_rooms(hass, lights) -> None:
+    lights.add(L1)
+    FakeRoomRoutines(hass, {"hall": room("Hall", [L1])})
+    rr = RoomRoutines(hass)  # never refreshed yet
+    d = LightDriver(hass)
+    d.attach(rr)
+    await d.async_apply({L1: claim(L1, RED)}, (), True)
+    assert rr.answered and lights.take() == []
+    await d.async_stop()
