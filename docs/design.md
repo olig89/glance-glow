@@ -74,6 +74,31 @@ Per alert, as in the author's other integrations: *off*, *log only* (state chang
 logged with what they would have done; no light or action is touched) and *live*. New alerts start
 in log only, so one can run beside the automation it replaces before taking over.
 
+### Building blocks
+
+Everything above is built from **blocks**, so behaviour is added or removed per alert by adding or
+removing a block, and a new kind of behaviour is one new block:
+
+| Stage | What a block does | First blocks |
+|---|---|---|
+| Input | proposes a state (several inputs: the most urgent wins) | Entity state, Latch, Calendar |
+| Modifier | lowers, hides or holds the state | Only when, Acknowledge, Snooze, Timeout, Night |
+| Reaction | a gesture in a state → something to do | Acknowledge, Snooze, Run an action |
+| Output | shows the final state somewhere | Light (later: Room Routines light, phone notification) |
+
+The five states and the look per state are fixed: a shared vocabulary is what lets any block
+combine with any other.
+
+**Conditions are Home Assistant's own**: wherever a block needs a condition it takes an HA
+condition (state, attribute, numeric, time, sun, zone, template, and/or/not), edited with HA's
+condition editor, so anything Home Assistant knows can take part. Inputs and *Only when* are the
+"if this, and this"; outputs and reactions are the "then that". An entity that is unavailable
+gives "don't know", which never counts as a change.
+
+Each block declares its settings as a schema of HA selectors, so the page draws its editor with no
+code per block. **Starting points** (Appliance finished, Appliance status, Calendar day, Chore
+due) are ready-made stacks to begin from.
+
 ## Outputs, and who owns a light
 
 - **Lights that belong to no room routine** (the indicator LEDs): Glance Glow drives them directly
