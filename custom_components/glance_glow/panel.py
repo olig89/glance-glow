@@ -19,11 +19,14 @@ PANEL_ICON = "mdi:alarm-light-outline"
 STATIC_URL = f"/{DOMAIN}_static"
 _STATIC_KEY = f"{DOMAIN}_static"
 _PANEL_KEY = f"{DOMAIN}_panel"
+_REMOVE_KEY = f"{DOMAIN}_panel_remove"
 REMOVE_DELAY = 5  # seconds: a reload is quicker
 
 
 async def async_register_panel(hass: HomeAssistant) -> None:
     """Skipped quietly where the frontend isn't loaded (tests)."""
+    if (cancel := hass.data.pop(_REMOVE_KEY, None)) is not None:
+        cancel()  # loaded again after an unload: the page stays
     if hass.data.get(_PANEL_KEY) or "frontend" not in hass.config.components:
         return
     from homeassistant.components import panel_custom
@@ -58,13 +61,21 @@ def async_remove_panel_later(hass: HomeAssistant) -> None:
     """On unload: remove the page unless the entry is loaded again meanwhile. Adding or removing
     an alert reloads the entry, and the page that saved it must not vanish under its user."""
     from homeassistant.config_entries import ConfigEntryState
-    from homeassistant.core import callback
+    from homeassistant.core import CoreState, HassJob, callback
     from homeassistant.helpers.event import async_call_later
+
+    if hass.state is not CoreState.running:  # stopping (or not started): nobody is on the page
+        async_remove_panel(hass)
+        return
 
     @callback
     def _check(_now: object) -> None:
+        hass.data.pop(_REMOVE_KEY, None)
         if not any(e.state is ConfigEntryState.LOADED
                    for e in hass.config_entries.async_entries(DOMAIN)):
             async_remove_panel(hass)
 
-    async_call_later(hass, REMOVE_DELAY, _check)
+    if (cancel := hass.data.pop(_REMOVE_KEY, None)) is not None:
+        cancel()
+    hass.data[_REMOVE_KEY] = async_call_later(
+        hass, REMOVE_DELAY, HassJob(_check, cancel_on_shutdown=True))
