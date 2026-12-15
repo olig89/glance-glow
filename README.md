@@ -22,7 +22,8 @@ does something about it.
 
 - **Five states, the same everywhere:** *Off* (nothing to say), *Scheduled* (it will happen on its
   own), *Running* (it's happening), *Heads up* (soon) and *Needs you* (act now). Each alert uses the
-  ones it needs, with a look per state: colour, brightness, an effect, and a flash when it starts.
+  ones it needs, with a look per state: colour, brightness, an effect, and how it draws the eye
+  when it starts (see [Attention](#attention-flash-or-brighten)).
 - **Lights it owns:** an alert shows on the lights in its Light block, such as an indicator LED
   strip (one ESPHome light per LED) or a spare bulb. When two alerts want one light, the first in
   the list wins; a light no live alert wants is turned off; a light that comes back after a power
@@ -72,7 +73,8 @@ The catalogue:
 - **Night:** dims every look at night. Set once for the house; an alert's own Night overrides it,
   or says "never dim".
 - **Run an action:** a press in a state runs Home Assistant actions (a script, a button press).
-- **Light:** shows the alert on lights Glance Glow owns, with an optional brightness scale.
+- **Light:** shows the alert on lights Glance Glow owns; each light's resting level and attention
+  are house settings (see below).
 
 ### If this, and this, then that
 
@@ -109,8 +111,56 @@ Custom repositories (Integration) instead, then download it there.
 4. Leave it in **Log only** for a few days and compare the logbook with what really happened.
    Then switch it to **Live**.
 
-The house settings (a Night for every alert, the default snooze length) and the order of the
-alerts (the first wins a shared light) are on the same page.
+The house settings (a Night for every alert, the default snooze length, each light's own
+settings) and the order of the alerts (the first wins a shared light) are on the same page.
+
+## Attention: flash or brighten
+
+Each look says what happens on the light when its state starts (*Attention when it starts*):
+
+- **None:** the look just shows.
+- **Flash:** a short flash, then the look.
+- **Brighten:** the light goes to its brighten level (full brightness by default) for a few
+  seconds, then settles to the look. Gentler than a flash, and easy to see from across a room.
+- **Default:** whatever the light itself is set to (House, Lights).
+
+It plays once per occurrence: not again on the next evaluation, not when Night dims the light, not
+after a snooze ends and never after a restart. When a calendar day shows two looks, the first look
+that has an attention decides, and the two looks start alternating once it has settled. A **Test**
+plays it once too.
+
+## The house's lights
+
+House → **Lights** lists every light an alert's Light block uses, with that light's own settings:
+
+- **Resting level** (1-100 %): scales every look's brightness on this light, so a bright bulb can
+  sit next to small LEDs. Night's cap applies after it.
+- **Attention:** what a look's *Default* does here (none, flash or brighten).
+- **Brighten for** (1-30 s, default 3) and **Brighten to** (default 100 %). At night a brighten
+  goes to at most twice the night brightness, and never below the look itself.
+- **Try** plays the saved attention once on the light.
+
+A light with no settings rests at 100 % and has no attention, so nothing changes until you choose.
+Settings for a light no alert uses any more (or one removed from Home Assistant) are kept and
+marked; forget them from the list.
+
+A press on a button gives feedback on the alert's lights in the light's own style: a brighten for
+a brighten light, a flash otherwise (a press always confirms). A light showing nothing gets a dim
+white look for it, dimmed further at night.
+
+### From 0.1: the brightness scale
+
+0.1 had a *Brightness scale* on each Light block. From 0.2 it is each light's **resting level**:
+when 0.2 first loads, every light without settings takes the scale of the first Light block that
+names it with a scale other than 100 % (in alert order, then block order). The list shows them, and
+the next save stores them. If two blocks gave one light different scales, the first wins on both
+and the log says so. Nothing else looks different.
+
+**Going back to 0.1:** 0.2 still writes what 0.1 reads (each look's flash, each block's scale), so
+0.1 shows your alerts as 0.1 did: its own scales, flashes where a look says Flash, and nothing for
+Brighten or Default. But **saving anything in 0.1 drops the house's light settings**: back on 0.2,
+resting levels come back from the kept scales, while other resting levels, attentions and brighten
+settings must be set again.
 
 ## Presses, and who can press
 
@@ -142,7 +192,7 @@ them. Use lights that belong to no room (an indicator strip) for now.
 - **Block titles and settings are in English** on the page (Home Assistant's own editors and the
   entities are translated as usual).
 - **Flash and effects depend on the light:** an effect is sent only to a light that lists it, and a
-  light without a flash feature gets a quick off-on instead.
+  light without a flash feature gets a quick off-on instead. A brighten works on any dimmable light.
 - Actions hold fixed values: templates in actions aren't supported yet.
 - **Off forgets what the inputs remember** (a latch, a held calendar day); acknowledgements are
   kept.
@@ -155,7 +205,7 @@ them. Use lights that belong to no room (an indicator strip) for now.
 
 ## Design
 
-See [docs/design.md](docs/design.md) and the [v0.1 build plan](docs/v0.1-plan.md). Adding a block:
+See [docs/design.md](docs/design.md) and the build plans ([v0.1](docs/v0.1-plan.md), [v0.2 and v0.3](docs/v0.2-plan.md)). Adding a block:
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Development
