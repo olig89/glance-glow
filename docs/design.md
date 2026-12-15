@@ -1,6 +1,6 @@
 # Glance Glow: design
 
-Status: design, December 2026. Nothing is built yet.
+Status: design, December 2026. Built as v0.1 (see the [build plan](v0.1-plan.md)); the "Later" items are not.
 
 ## What it's for
 
