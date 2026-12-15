@@ -145,6 +145,7 @@ async def test_a_press_in_each_mode(hass: HomeAssistant, hass_storage, started) 
     presses = [e.data for e in events if e.data["kind"] == "press"]
     assert presses[-1]["message"] == f"press in Off: done, now Off (from {BUTTON})"
     assert driver.flashes == [["light.indicator_1"]]  # feedback for a live press
+    assert driver.caps == [None]  # no Night: no cap
 
     await runtime.async_set_mode("dish", Mode.OFF)
     press_button(hass, "2026-12-15T10:02:00.000+00:00")
