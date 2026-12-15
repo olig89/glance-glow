@@ -27,6 +27,15 @@ const MODE_HELP = {
 };
 const HOLD_LABEL = { snooze: "Snoozed", night: "Night" };
 const LOOK_STATES = ["needs_you", "heads_up", "running", "scheduled"];
+const STAGES = ["input", "modifier", "reaction", "output"];
+const STAGE_LABEL = { input: "Inputs", modifier: "Modifiers", reaction: "Reactions", output: "Outputs", unknown: "Not supported by this version" };
+const STAGE_HELP = {
+  input: "What makes the alert true. Each input proposes a state; the most urgent one shows (equal ones: the first in this list).",
+  modifier: "Hide, hold or change what the inputs propose: only when, acknowledged, snoozed, timed out, night.",
+  reaction: "What a press does, by state. The first reaction in this list that handles a press wins.",
+  output: "Where the alert shows.",
+  unknown: "Kept as they are and skipped, so a newer version can use them again.",
+};
 const STATE_HELP = {
   scheduled: "Something will happen on its own; nothing to do.",
   running: "It's happening now.",
@@ -124,7 +133,8 @@ class GlanceGlowPanel extends Base {
     this._open = null; // alert id whose detail is open
     this._history = {}; // alert id -> {loading, entries, error}
     this._houseDraft = null; // {house_blocks, default_snooze_minutes, errors}
-    this._editor = null; // {id (null: new), draft: alert config, errors, effects, testing}
+    this._editor = null; // {id (null: new), draft: alert config, errors, effects}
+    this._choosing = false; // picking how a new alert starts
     this._dragging = null; // alert id being dragged on the shelf
     this._notice = null; // {text, bad}
     this._busy = false;
@@ -198,7 +208,7 @@ class GlanceGlowPanel extends Base {
   }
 
   _editing() {
-    return !!(this._houseDraft || this._dragging || this._editor);
+    return !!(this._houseDraft || this._dragging || this._editor || this._choosing);
   }
 
   _kind(name) {
@@ -258,10 +268,10 @@ class GlanceGlowPanel extends Base {
   _body(d) {
     if (this._tab === "house") return this._house(d);
     if (this._editor) return this._alertEditor(d);
+    if (this._choosing) return this._chooser();
     const alert = this._open && d.alerts.find((a) => a.id === this._open);
     if (alert) return this._detail(d, alert);
-    this._open = null;
-    return this._shelf(d);
+    return this._shelf(d); // (a just-saved alert opens when the next snapshot brings it)
   }
 
   // ---- the shelf ----
@@ -299,8 +309,9 @@ class GlanceGlowPanel extends Base {
 
   _shelf(d) {
     const admin = this._admin;
+    const add = admin && this._catalogue ? `<div class="addrow"><button class="btn primary" data-action="new-alert"><ha-icon icon="mdi:plus"></ha-icon> New alert</button></div>` : "";
     if (!d.alerts.length) {
-      return `<div class="card empty">No alerts yet.${admin ? " Alerts are made of blocks: an input that makes the alert true, the lights it shows on, and what a press does." : ""}</div>`;
+      return `<div class="card empty">No alerts yet.${admin ? " Alerts are made of blocks: an input that makes the alert true, the lights it shows on, and what a press does." : ""}</div>${add}`;
     }
     const n = d.alerts.length;
     return `
@@ -328,7 +339,8 @@ class GlanceGlowPanel extends Base {
           )
           .join("")}
       </div>
-      ${admin && n > 1 ? `<p class="explain">When two alerts share a light, the one higher in this list shows.</p>` : ""}`;
+      ${admin && n > 1 ? `<p class="explain">When two alerts share a light, the one higher in this list shows.</p>` : ""}
+      ${add}`;
   }
 
   // ---- one alert ----
@@ -357,7 +369,7 @@ class GlanceGlowPanel extends Base {
         ${h?.error ? `<div class="muted">${esc(h.error)}</div>` : ""}
         ${h?.entries && !h.entries.length ? `<div class="muted">Nothing in the last 24 hours.</div>` : ""}
         ${(h?.entries || [])
-          .map((e) => `<div class="logrow"><span class="when">${esc(when(e.when))}</span> ${esc(e.message || e.state || "")}</div>`)
+          .map((e) => `<div class="logrow"><span class="when">${esc(when(e.when))}</span> ${esc(e.message || `${e.name ? `${e.name}: ` : ""}${STATE_LABEL[e.state] || MODE_LABEL[e.state] || e.state || ""}`)}</div>`)
           .join("")}
       </div>` : ""}`;
   }
@@ -408,9 +420,16 @@ class GlanceGlowPanel extends Base {
   async _openEditor(id) {
     const a = this._data.alerts.find((x) => x.id === id);
     if (!a?.config) return;
-    this._editor = { id, draft: JSON.parse(JSON.stringify(a.config)), errors: [], effects: [] };
+    const draft = JSON.parse(JSON.stringify(a.config));
+    draft.blocks = this._withDefaults(draft.blocks);
+    this._editor = { id, draft, errors: [], effects: [] };
     this._render();
     this._loadEffects();
+  }
+
+  _effectsSoon() {
+    clearTimeout(this._effectsTimer);
+    this._effectsTimer = setTimeout(() => this._loadEffects(), 800);
   }
 
   // The effects the alert's outputs offer, for the look editor (asked again when outputs change).
@@ -451,9 +470,11 @@ class GlanceGlowPanel extends Base {
     const canTest = !!(ed.id && d.running);
     return `
       <button class="btn text back" data-action="close-editor"><ha-icon icon="mdi:arrow-left"></ha-icon> ${a ? esc(a.name) : "All alerts"}</button>
+      ${!ed.id ? `<h2>New alert</h2>` : ""}
       ${this._formsWarning()}
       ${errors.base.length ? `<div class="card warn">${errors.base.map(esc).join("<br>")}</div>` : ""}
-      <div class="card"><div data-form="alert"></div></div>
+      <div class="card"><div data-form="alert-info"></div></div>
+      ${this._blockStack(d, errors)}
       <h2>Looks</h2>
       <p class="explain">How each state shows on the alert's lights. A state the alert never reaches can stay as it is; a calendar kind's own look replaces these.${canTest ? " <b>Test</b> shows a look on the real lights for ten seconds, in any mode." : ""}</p>
       <div class="looks">
@@ -484,6 +505,107 @@ class GlanceGlowPanel extends Base {
       </div>`;
   }
 
+  // ---- a new alert: blank or from a starting point ----
+
+  _chooser() {
+    const points = this._catalogue?.starting_points || [];
+    return `
+      <button class="btn text back" data-action="close-chooser"><ha-icon icon="mdi:arrow-left"></ha-icon> All alerts</button>
+      <h2>New alert</h2>
+      <p class="explain">Start from a ready-made stack and change what you need, or from nothing. Every new alert starts in <b>Log only</b>: it writes what it would do in the logbook and touches no light until you make it live.</p>
+      <div class="points">
+        ${points
+          .map((p) => `<button class="card point" data-point="${esc(p.id)}">
+            <span class="blocktitle">${esc(p.title)}</span>
+            <span class="meta">${esc(p.description)}</span>
+            <span class="chips">${p.blocks.map((b) => `<span class="chip">${esc(this._kind(b.kind)?.title || b.kind)}</span>`).join("")}</span>
+          </button>`)
+          .join("")}
+        <button class="card point" data-point="">
+          <span class="blocktitle">Blank</span>
+          <span class="meta">No blocks yet: add them yourself.</span>
+        </button>
+      </div>`;
+  }
+
+  _newAlert(pointId) {
+    const p = (this._catalogue?.starting_points || []).find((x) => x.id === pointId);
+    const draft = p
+      ? { name: p.name, looks: JSON.parse(JSON.stringify(p.looks || {})), blocks: JSON.parse(JSON.stringify(p.blocks)), button: null }
+      : { name: "", looks: {}, blocks: [], button: null };
+    draft.blocks = this._withDefaults(draft.blocks);
+    this._choosing = false;
+    this._editor = { id: null, draft, errors: [], effects: [] };
+    this._render();
+    this._loadEffects();
+  }
+
+  // Blocks as the editor shows them: a field left at its default shows that default (ha-form
+  // shows a missing value as empty). Saving stores the same settings the server would fill in.
+  _withDefaults(blocks) {
+    return (blocks || []).map((b) => {
+      const kind = this._kind(b.kind);
+      return kind ? { ...b, settings: { ...defaultSettings(kind.schema), ...(b.settings || {}) } } : b;
+    });
+  }
+
+  // ---- the block stack ----
+
+  _blockStack(d, errors) {
+    const ed = this._editor;
+    const status = d.alerts.find((x) => x.id === ed.id)?.blocks || {};
+    const groups = groupBlocks(ed.draft.blocks || [], (k) => this._kind(k));
+    const kinds = this._catalogue?.kinds || [];
+    return `
+      <h2>Blocks</h2>
+      <p class="explain">If this (inputs), and this (modifiers), then that (reactions and outputs). Conditions are Home Assistant's own.</p>
+      ${[...STAGES, "unknown"]
+        .map((stage) => {
+          const items = groups[stage] || [];
+          const addable = kinds.filter((k) => k.stages[0] === stage);
+          if (stage === "unknown" && !items.length) return "";
+          return `<section class="stage" aria-label="${esc(STAGE_LABEL[stage])}">
+            <h3>${esc(STAGE_LABEL[stage])}</h3>
+            <p class="meta">${esc(STAGE_HELP[stage])}</p>
+            ${items
+              .map((it, pos) =>
+                this._blockCard(it.block, it.index, status[it.block.id], errors.rows[it.index], "alert", {
+                  up: pos > 0,
+                  down: pos < items.length - 1,
+                  unknown: stage === "unknown",
+                })
+              )
+              .join("")}
+            ${stage === "reaction" ? this._pressOrder() : ""}
+            ${addable.length ? `<div class="addrow">${addable
+              .map((k) => `<button class="btn small" data-add-block="${esc(k.kind)}" title="${esc(k.description || "")}"><ha-icon icon="mdi:plus"></ha-icon> ${esc(k.title)}</button>`)
+              .join("")}</div>` : ""}
+          </section>`;
+        })
+        .join("")}`;
+  }
+
+  // Blocks that react to presses, in the order that decides which one gets a press. Shown when
+  // one of them sits in another group (Acknowledge and Snooze are modifiers too), so the order
+  // between them can still be set.
+  _pressOrder() {
+    const blocks = this._editor.draft.blocks || [];
+    const reacting = blocks.map((b, index) => ({ b, index, kind: this._kind(b.kind) })).filter((x) => x.kind?.stages.includes("reaction"));
+    if (reacting.length < 2 || reacting.every((x) => x.kind.stages[0] === "reaction")) return "";
+    return `<div class="card pressorder">
+      <div class="blocktitle">Who gets a press</div>
+      <div class="meta">The first block in this order that handles a press in the alert's state wins.</div>
+      <ol>${reacting
+        .map((x, pos) => {
+          const gestures = (x.b.settings?.gestures || []).join(", ");
+          return `<li><span class="grow">${esc(x.kind.title)}${gestures ? ` <span class="meta inline">(${esc(gestures)})</span>` : ""}</span>
+            <button class="iconbtn" data-pmove="${x.index}" data-dir="-1" ${pos ? "" : "disabled"} aria-label="Move ${esc(x.kind.title)} earlier"><ha-icon icon="mdi:chevron-up"></ha-icon></button>
+            <button class="iconbtn" data-pmove="${x.index}" data-dir="1" ${pos < reacting.length - 1 ? "" : "disabled"} aria-label="Move ${esc(x.kind.title)} later"><ha-icon icon="mdi:chevron-down"></ha-icon></button></li>`;
+        })
+        .join("")}</ol>
+    </div>`;
+  }
+
   async _saveAlert() {
     const ed = this._editor;
     const result = await this._call({ type: "glance_glow/save_alert", alert: ed.draft });
@@ -494,9 +616,8 @@ class GlanceGlowPanel extends Base {
       return this._render();
     }
     this._editor = null;
-    this._open = result.alert.id;
     this._notice = { text: `${result.alert.name} saved.` };
-    this._render();
+    this._openAlert(result.alert.id);
   }
 
   async _deleteAlert() {
@@ -554,9 +675,9 @@ class GlanceGlowPanel extends Base {
   }
 
   // One block: its title, description, ha-form and remove. ``where`` says whose list it is in.
-  _blockCard(b, i, status, rowErrors, where) {
+  _blockCard(b, i, status, rowErrors, where, move = null) {
     const kind = this._kind(b.kind);
-    const unknown = !kind || (status && !status.supported);
+    const unknown = !kind || (status && !status.supported) || move?.unknown;
     return `
       <div class="card block ${unknown ? "unknown" : ""}" data-block="${i}">
         <div class="blockhead">
@@ -564,10 +685,12 @@ class GlanceGlowPanel extends Base {
             <div class="blocktitle">${esc(kind?.title || b.kind)}</div>
             ${unknown ? `<div class="meta">Not supported by this version: kept as it is and skipped.</div>` : kind.description ? `<div class="meta">${esc(kind.description)}</div>` : ""}
           </div>
+          ${move ? `<button class="iconbtn" data-bmove="${i}" data-dir="-1" ${move.up ? "" : "disabled"} aria-label="Move ${esc(kind?.title || b.kind)} up"><ha-icon icon="mdi:chevron-up"></ha-icon></button>
+          <button class="iconbtn" data-bmove="${i}" data-dir="1" ${move.down ? "" : "disabled"} aria-label="Move ${esc(kind?.title || b.kind)} down"><ha-icon icon="mdi:chevron-down"></ha-icon></button>` : ""}
           <button class="iconbtn" data-remove="${where}:${i}" aria-label="Remove ${esc(kind?.title || b.kind)}"><ha-icon icon="mdi:delete-outline"></ha-icon></button>
         </div>
         ${!unknown && kind.schema.length ? `<div data-form="${where}:${i}"></div>` : ""}
-        ${rowErrors && !kind?.schema.length && rowErrors.base ? `<div class="bad">${esc(rowErrors.base)}</div>` : ""}
+        ${rowErrors?.base && (unknown || !kind?.schema.length) ? `<div class="bad">${esc(rowErrors.base)}</div>` : ""}
       </div>`;
   }
 
@@ -637,7 +760,7 @@ class GlanceGlowPanel extends Base {
   // again (most changes don't: the form shows them already).
   _formSpec(key) {
     const [where, index] = key.split(":");
-    if (where === "alert" && this._editor) {
+    if (where === "alert-info" && this._editor) {
       const ed = this._editor;
       return {
         schema: [
@@ -682,6 +805,24 @@ class GlanceGlowPanel extends Base {
         },
       };
     }
+    if (where === "alert" && this._editor) {
+      const ed = this._editor;
+      const i = Number(index);
+      const b = ed.draft.blocks[i];
+      const kind = this._kind(b?.kind);
+      if (!kind) return null;
+      const schema = formSchema(kind.schema, ed.effects);
+      const errors = mapErrors(ed.errors, "blocks", (j) => this._kind(ed.draft.blocks[j]?.kind)?.schema);
+      return {
+        schema,
+        data: b.settings || {},
+        error: errors.rows[i] || {},
+        set: (v) => {
+          b.settings = keepEmptyLists(schema, v, b.settings);
+          if (kind.stages.includes("output")) this._effectsSoon();
+        },
+      };
+    }
     if (where === "house") {
       const house = this._houseDraft || this._data.house;
       const b = house.house_blocks[Number(index)];
@@ -693,7 +834,8 @@ class GlanceGlowPanel extends Base {
         data: b.settings || {},
         error: errors.rows[Number(index)] || {},
         set: (v) => {
-          this._houseDraftStart().house_blocks[Number(index)].settings = v;
+          const hb = this._houseDraftStart().house_blocks[Number(index)];
+          hb.settings = keepEmptyLists(formSchema(kind.schema), v, hb.settings);
         },
       };
     }
@@ -743,7 +885,41 @@ class GlanceGlowPanel extends Base {
           draft.errors = [];
           this._render();
         }
+        if (where === "alert" && this._editor) {
+          this._editor.draft.blocks.splice(Number(index), 1);
+          this._editor.errors = [];
+          this._render();
+          this._loadEffects();
+        }
       })
+    );
+    root.querySelectorAll("[data-bmove]").forEach((el) =>
+      el.addEventListener("click", () => {
+        const ed = this._editor;
+        ed.draft.blocks = moveInStage(ed.draft.blocks, Number(el.dataset.bmove), Number(el.dataset.dir), (k) => this._kind(k));
+        ed.errors = [];
+        this._render();
+      })
+    );
+    root.querySelectorAll("[data-pmove]").forEach((el) =>
+      el.addEventListener("click", () => {
+        const ed = this._editor;
+        const reacts = (b) => !!this._kind(b.kind)?.stages.includes("reaction");
+        ed.draft.blocks = moveAmong(ed.draft.blocks, Number(el.dataset.pmove), Number(el.dataset.dir), reacts);
+        ed.errors = [];
+        this._render();
+      })
+    );
+    root.querySelectorAll("[data-add-block]").forEach((el) =>
+      el.addEventListener("click", () => {
+        const kind = this._kind(el.dataset.addBlock);
+        this._editor.draft.blocks = [...(this._editor.draft.blocks || []), { kind: kind.kind, settings: defaultSettings(kind.schema) }];
+        this._render();
+        if (kind.stages.includes("output")) this._loadEffects();
+      })
+    );
+    root.querySelectorAll("[data-point]").forEach((el) =>
+      el.addEventListener("click", () => this._newAlert(el.dataset.point))
     );
     root.querySelectorAll("[data-edit]").forEach((el) =>
       el.addEventListener("click", () => this._openEditor(el.dataset.edit))
@@ -830,6 +1006,13 @@ class GlanceGlowPanel extends Base {
         return this._render();
       case "save-house":
         return this._saveHouse();
+      case "new-alert":
+        this._choosing = true;
+        this._open = null;
+        return this._render();
+      case "close-chooser":
+        this._choosing = false;
+        return this._render();
       case "close-editor":
         this._editor = null;
         this._notice = null;
@@ -971,6 +1154,53 @@ export function fromLookForm(v) {
   };
 }
 
+// The blocks grouped by their first stage, for display only: the stored order is never changed
+// by grouping (the first reaction that handles a press wins). Kinds this version doesn't know
+// go under "unknown". Each item keeps its index in the stored list.
+export function groupBlocks(blocks, kindOf) {
+  const groups = {};
+  (blocks || []).forEach((block, index) => {
+    const stage = kindOf(block.kind)?.stages?.[0] || "unknown";
+    (groups[stage] = groups[stage] || []).push({ block, index });
+  });
+  return groups;
+}
+
+// Move block ``index`` up (-1) or down (1) past the next block of the same group; every other
+// block keeps its place. Returns a new list.
+export function moveInStage(blocks, index, dir, kindOf) {
+  const stageOf = (b) => kindOf(b.kind)?.stages?.[0] || "unknown";
+  const stage = stageOf(blocks[index]);
+  return moveAmong(blocks, index, dir, (b) => stageOf(b) === stage);
+}
+
+// Move block ``index`` past the next block (up -1, down 1) for which ``same`` holds.
+export function moveAmong(blocks, index, dir, same) {
+  let j = index + dir;
+  while (j >= 0 && j < blocks.length && !same(blocks[j])) j += dir;
+  if (j < 0 || j >= blocks.length) return blocks.slice();
+  const out = blocks.slice();
+  [out[index], out[j]] = [out[j], out[index]];
+  return out;
+}
+
+// A field that holds a list (a multiple select or entity, conditions, actions, a list of
+// objects) and was cleared is sent as [] rather than left out: a missing key would bring the
+// field's default back. A key that wasn't there before stays out (the default applies).
+export function keepEmptyLists(schema, value, previous = {}) {
+  const out = { ...value };
+  for (const item of schema || []) {
+    const sel = item.selector || {};
+    const isList = sel.condition !== undefined || sel.action !== undefined || sel.select?.multiple || sel.entity?.multiple || sel.object?.multiple;
+    const cleared = out[item.name] === undefined || out[item.name] === null;
+    if (isList && cleared && previous && item.name in previous) out[item.name] = [];
+  }
+  return out;
+}
+
+// Selectors this page draws with ha-form (core/schema.py DRAWABLE_SELECTORS; a test checks).
+export const DRAWABLE = ["entity", "state", "text", "number", "boolean", "select", "time", "duration", "color_rgb", "action", "condition", "object"];
+
 // Settings for a new block: each field's default.
 export function defaultSettings(schema) {
   const out = {};
@@ -1068,6 +1298,17 @@ const STYLES = `
   .lookhead { display:flex; align-items:center; gap:12px; margin-bottom:6px; }
   .tag { font-size:11px; font-weight:400; color: var(--secondary-text-color); border:1px solid var(--divider-color); border-radius:8px; padding:0 6px; margin-left:4px; }
   .btn.danger { color: var(--error-color, #db4437); border-color: var(--error-color, #db4437); }
+  .stage { margin-top:8px; }
+  .pressorder ol { margin:8px 0 0; padding-left:20px; }
+  .pressorder li { display:flex; align-items:center; gap:4px; }
+  .meta.inline { display:inline; }
+  .stage h3 { font-size:14px; font-weight:500; margin:16px 0 2px; }
+  .stage > .meta { margin-bottom:8px; }
+  .points { display:grid; gap:10px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
+  .point { display:flex; flex-direction:column; gap:6px; text-align:left; font:inherit; color:inherit; cursor:pointer; margin:0; }
+  .point:hover, .point:focus-visible { border-color: var(--primary-color); outline:none; }
+  .chips { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
+  .chip { font-size:11px; border-radius:10px; padding:1px 8px; background: var(--secondary-background-color); color: var(--secondary-text-color); }
   .savebar { position:sticky; bottom:0; display:flex; gap:8px; padding:12px 0; background: var(--primary-background-color); border-top:1px solid var(--divider-color); margin-top:16px; }
 
   @media (max-width: 600px) {
