@@ -15,7 +15,7 @@
 
 // Must match manifest.json and const.py VERSION (a test checks). Compared with the running
 // integration so a tab still holding old page code after an update says so.
-const PANEL_VERSION = "0.0.1";
+const PANEL_VERSION = "0.1.0";
 
 const STATES = ["off", "scheduled", "running", "heads_up", "needs_you"];
 const STATE_LABEL = { off: "Off", scheduled: "Scheduled", running: "Running", heads_up: "Heads up", needs_you: "Needs you" };
