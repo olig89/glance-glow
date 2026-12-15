@@ -133,7 +133,9 @@ def normalise(schema: Schema, data: Mapping[str, Any] | None, base: str = "") \
         -> tuple[dict[str, Any], list[FieldError]]:
     """Check ``data`` against ``schema``; return the stored form and every error with its path.
 
-    A missing optional field takes its default (or stays out). Keys the schema doesn't know are
+    A missing optional field takes its default (or stays out); an empty list in a list-valued
+    field (multiple entity/select, condition, action, objects) is kept as ``[]``. Keys the schema
+    doesn't know are
     kept as they are (a newer version's setting survives a downgrade).
     """
     data = data or {}
@@ -142,6 +144,11 @@ def normalise(schema: Schema, data: Mapping[str, Any] | None, base: str = "") \
     for fld in schema:
         path = path_join(base, fld.name)
         raw = data.get(fld.name, _MISSING)
+        if raw == [] and _holds_a_list(fld) and not fld.required:
+            # An empty list is a choice ("no physical gestures"), not a missing value: kept, never
+            # replaced by the default. Only a missing key takes the default.
+            out[fld.name] = []
+            continue
         if raw is _MISSING or raw is None or raw == "" or raw == []:
             if fld.required:
                 errors.append(FieldError(path, "required"))
@@ -156,6 +163,11 @@ def normalise(schema: Schema, data: Mapping[str, Any] | None, base: str = "") \
         errors.extend(sub)
         out[fld.name] = value
     return out, errors
+
+
+def _holds_a_list(fld: Field) -> bool:
+    """Fields whose stored value is a list (so ``[]`` is a value of its own)."""
+    return fld.type in (CONDITION, ACTION, OBJECTS) or (fld.type in (ENTITY, SELECT) and fld.multiple)
 
 
 def _normalise_value(fld: Field, raw: Any, path: str) -> tuple[Any, list[FieldError]]:
