@@ -508,6 +508,20 @@ async def async_end_all_holds(hass: HomeAssistant) -> int:
     return ended
 
 
+# Every repair issue about Room Routines (the guard's, and per alert: needed, not holdable).
+ISSUE_PREFIXES = (ISSUE_ID, "room_routines_needed_", "room_routines_not_holdable_")
+
+
+def delete_stale_issues(hass: HomeAssistant, prefixes: Iterable[str] = ISSUE_PREFIXES,
+                        keep: Iterable[str] = ()) -> None:
+    """Delete Glance Glow's repair issues whose id starts with one of ``prefixes``, except
+    ``keep`` (issues a previous run left: a deleted alert's, or the integration's on removal)."""
+    prefixes, keep = tuple(prefixes), set(keep)
+    for domain, issue_id in list(ir.async_get(hass).issues):
+        if domain == DOMAIN and issue_id.startswith(prefixes) and issue_id not in keep:
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
 def update_issue(hass: HomeAssistant, guarded: Iterable[str]) -> None:
     """A repair issue naming the lights Glance Glow won't drive; deleted once none are left."""
     lights = sorted(set(guarded))

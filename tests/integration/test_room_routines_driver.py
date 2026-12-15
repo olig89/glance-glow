@@ -61,6 +61,7 @@ def fake(hass: HomeAssistant) -> FakeRoomRoutines:
 @pytest.fixture
 async def driver(hass: HomeAssistant, fake):
     rr = RoomRoutines(hass)
+    rr.async_listen()
     await rr.async_refresh()
     d = RoomRoutinesDriver(hass)
     d.attach(rr)
@@ -452,3 +453,109 @@ async def test_room_routines_arrives_after_glance_glow(hass: HomeAssistant,
     await hass.async_block_till_done()
     assert set(fake.holds) == {"glance_glow.a"}
     assert issues.async_get_issue(DOMAIN, "room_routines_needed_a") is None
+
+
+# --- GG-27: outages, the reconcile mark, refusals, attention, stale issues, effects ---------
+
+
+async def test_one_failed_call_ends_the_apply(hass, fake, driver) -> None:
+    lit = await driver.async_apply({ISLAND: claim(ISLAND, RED, "a"),
+                                    SHELF: claim(SHELF, RED, "b")}, (), False)
+    fake.set_up = False  # loaded but not answering: every call fails
+    fake.attempts = 0
+    await driver.async_apply({ISLAND: claim(ISLAND, GREEN, "a"),
+                              SHELF: claim(SHELF, GREEN, "b"), PENDANT: claim(PENDANT, RED, "c")},
+                             lit, False)
+    assert fake.attempts == 1  # the first failure stops the rest of the apply
+
+
+async def test_the_reconcile_mark_waits_for_an_answer_and_survives_failures(
+        hass: HomeAssistant, fake) -> None:
+    await fake_hold(fake, "glance_glow.gone")
+    rr = RoomRoutines(hass)  # no answer yet
+    d = RoomRoutinesDriver(hass)
+    d.attach(rr)
+    await d.async_apply({ISLAND: claim(ISLAND, RED)}, (), False)
+    assert "glance_glow.gone" in fake.holds  # holds not listed yet: nothing ended, still marked
+    await rr.async_refresh()
+    fake.set_up = False  # the end fails
+    await d.async_apply({ISLAND: claim(ISLAND, RED)}, (), False)
+    assert "glance_glow.gone" in fake.holds
+    fake.set_up = True
+    await d.async_apply({ISLAND: claim(ISLAND, RED)}, (), False)
+    assert "glance_glow.gone" not in fake.holds
+    await d.async_stop()
+
+
+async def test_a_refusal_is_logged_once_and_not_asked_again(hass, fake, driver,
+                                                            caplog) -> None:
+    lit = await driver.async_apply({ISLAND: claim(ISLAND, RED), SHELF: claim(SHELF, RED)},
+                                   (), False)
+    fake.rooms["kitchen"] = room("Kitchen", [ISLAND])  # the shelf leaves, without an event
+    decision = {ISLAND: claim(ISLAND, RED), SHELF: claim(SHELF, RED)}
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(3):
+            lit = await driver.async_apply(decision, lit, False)
+    asked_shelf = [d for c, d in fake.calls if c == "inform_start" and SHELF in d["lights"]]
+    assert len(asked_shelf) == 2  # the first start, and the one refused replace
+    assert caplog.text.count("refused its room lights") == 1
+    assert held(fake) == {"glance_glow.a": {ISLAND: rr_look(RED)}}
+    fake.load({"kitchen": room("Kitchen", [ISLAND, SHELF])})  # Room Routines changed
+    await hass.async_block_till_done()
+    await driver.async_apply(decision, lit, False)
+    assert held(fake) == {"glance_glow.a": {ISLAND: rr_look(RED), SHELF: rr_look(RED)}}
+
+
+async def test_attention_waits_for_a_successful_send(hass, fake, driver, freezer) -> None:
+    fake.set_up = False
+    lit = await driver.async_apply({ISLAND: claim(ISLAND, RED, token="t1"),
+                                    SHELF: claim(SHELF, RED, "b", token="t1",
+                                                 brighten=(100, 3.0))}, (), False)
+    assert fake.flashes == [] and fake.holds == {}
+    fake.set_up = True
+    await driver.async_apply({ISLAND: claim(ISLAND, RED, token="t1"),
+                              SHELF: claim(SHELF, RED, "b", token="t1", brighten=(100, 3.0))},
+                             lit, False)
+    assert fake.flashes == ["glance_glow.a"]  # played on the first send that went through
+    assert held(fake)["glance_glow.b"][SHELF]["brightness_pct"] == 100.0
+
+
+async def test_stale_issues_go_on_the_first_apply(hass, fake, driver) -> None:
+    issues = ir.async_get(hass)
+    for issue_id in ("room_routines_needed_gone", "room_routines_not_holdable_gone",
+                     "room_routines_not_holdable_a"):
+        ir.async_create_issue(hass, DOMAIN, issue_id, is_fixable=False,
+                              severity=ir.IssueSeverity.WARNING,
+                              translation_key="room_routines_needed",
+                              translation_placeholders={"alert": "x", "lights": "y"})
+    await driver.async_apply({ISLAND: claim(ISLAND, RED), LOOSE: claim(LOOSE, RED)}, (), False)
+    assert issues.async_get_issue(DOMAIN, "room_routines_needed_gone") is None
+    assert issues.async_get_issue(DOMAIN, "room_routines_not_holdable_gone") is None
+    assert issues.async_get_issue(DOMAIN, "room_routines_not_holdable_a") is not None
+
+
+@pytest.mark.usefixtures("stub_runtime")
+async def test_removal_deletes_every_room_routines_issue(hass: HomeAssistant, fake) -> None:
+    entry = await setup_entry(hass, house())
+    for issue_id in ("room_routines_lights", "room_routines_needed_a",
+                     "room_routines_not_holdable_b"):
+        ir.async_create_issue(hass, DOMAIN, issue_id, is_fixable=False,
+                              severity=ir.IssueSeverity.WARNING,
+                              translation_key="room_routines_needed",
+                              translation_placeholders={"alert": "x", "lights": "y"})
+    await hass.config_entries.async_remove(entry.entry_id)
+    assert not [i for (d, i) in ir.async_get(hass).issues if d == DOMAIN]
+
+
+async def test_the_effect_stays_while_a_light_is_away(hass, fake, driver) -> None:
+    pulse = LookSet.single(Look((0, 255, 0), 50, effect="pulse"))
+    hass.states.async_set(ISLAND, "on", {"effect_list": ["Pulse"]})
+    hass.states.async_set(SHELF, "on", {"effect_list": ["Pulse"]})
+    decision = {ISLAND: claim(ISLAND, pulse), SHELF: claim(SHELF, pulse)}
+    lit = await driver.async_apply(decision, (), False)
+    hass.states.async_set(SHELF, "unavailable", {})
+    lit = await driver.async_apply(decision, lit, False)
+    hass.states.async_set(ISLAND, "unavailable", {})
+    await driver.async_apply(decision, lit, False)
+    assert fake.holds["glance_glow.a"]["effect"] == "Pulse"
+    assert fake.commands == ["glance_glow.a"]  # never re-sent without it

@@ -82,23 +82,24 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await entry.runtime_data.async_stop()
     if entry.disabled_by is not None:
         # Disabled: hand every room light back (a reload leaves the holds for the next start).
-        from .adapters.room_routines import async_end_all_holds
+        from .adapters.room_routines import async_end_all_holds, delete_stale_issues
 
         await async_end_all_holds(hass)
+        delete_stale_issues(hass)
     async_remove_panel_later(hass)
     return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """The integration is removed: its runtime state goes with it, and its Room Routines holds
-    end (if Room Routines is down, the log says to end them on its page)."""
+    """The integration is removed: its runtime state goes with it, its Room Routines holds end
+    (if Room Routines is down, the log says to end them on its page) and its repair issues go."""
     from homeassistant.helpers.storage import Store
-
-    from .adapters.room_routines import async_end_all_holds
 
     from .adapters.room_routines import STORE_KEY as RR_STORE_KEY
     from .adapters.room_routines import STORE_VERSION as RR_STORE_VERSION
+    from .adapters.room_routines import async_end_all_holds, delete_stale_issues
 
     await Store(hass, STORE_VERSION, STORE_KEY).async_remove()
     await Store(hass, RR_STORE_VERSION, RR_STORE_KEY).async_remove()
     await async_end_all_holds(hass)
+    delete_stale_issues(hass)
