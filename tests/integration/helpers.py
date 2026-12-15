@@ -56,7 +56,7 @@ class RecordingDriver(OutputDriver):
         RecordingDriver.instances.append(self)
 
     async def async_apply(self, decision: Decision, lit: Collection[str],
-                          restart: bool) -> Collection[str]:
+                          restart: bool, claimed: Collection[str] = ()) -> Collection[str]:
         self.applies.append(restart)
         now_lit = set(lit)
         for target, claim in decision.items():

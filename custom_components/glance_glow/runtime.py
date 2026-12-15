@@ -145,6 +145,8 @@ class GlanceGlowRuntime:
         self.drivers: dict[str, OutputDriver] = {
             kind: cls(hass) for kind, cls in (drivers if drivers is not None
                                               else driver_classes()).items()}
+        for driver in self.drivers.values():
+            driver.request_evaluation = self.async_request_evaluation
         self.actions = ActionRunner(hass)
         # Inputs from Home Assistant, kept by the adapters (from async_start).
         self.conditions: dict[str, ConditionAnswer] = {}
@@ -376,7 +378,9 @@ class GlanceGlowRuntime:
                 continue
             lit = self.state.lit_targets(kind)
             try:
-                new_lit = await driver.async_apply(decision, lit, result.restart)
+                new_lit = await driver.async_apply(
+                    decision, lit, result.restart,
+                    claimed={c.target for c in result.claims.get(kind, ())})
             except Exception:  # noqa: BLE001 - a driver bug must not stop the runtime
                 _LOGGER.exception("The %s driver failed", kind)
                 continue
