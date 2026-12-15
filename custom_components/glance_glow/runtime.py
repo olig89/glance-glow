@@ -7,8 +7,8 @@ what changed.
 
 Order at start: restore the stored runtime state, build the house, start the adapters (so the
 first evaluation has answers), then, **once Home Assistant has started** (other integrations'
-entities, calendars above all, are loaded by then), fetch the calendars (bounded) and run the first
-evaluation with ``restart`` (catch-up, no flashes). Until then nothing is evaluated: a light keeps
+entities, calendars above all, are loaded by then), fetch the calendars and Room Routines' rooms
+(each bounded) and run the first evaluation with ``restart`` (catch-up, no flashes). Until then nothing is evaluated: a light keeps
 what it showed before the restart.
 
 Options changes don't reload: the house is rebuilt in place, keeping runtime state and the
@@ -59,6 +59,7 @@ from homeassistant.util import dt as dt_util
 
 from .adapters.calendar import CalendarAdapter
 from .adapters.conditions import ConditionAdapter
+from .adapters.room_routines import RoomRoutines
 from .const import (
     BACKSTOP_INTERVAL_MINUTES,
     DOMAIN,
@@ -185,11 +186,14 @@ class GlanceGlowRuntime:
         self.house = house_from_options(entry.options)
         self.state = RuntimeState()
         self.results: dict[str, AlertResult] = {}
+        # The one link with Room Routines (its rooms, and holds on their lights), for the drivers.
+        self.room_routines = RoomRoutines(hass)
         self.drivers: dict[str, OutputDriver] = {
             kind: cls(hass) for kind, cls in (drivers if drivers is not None
                                               else driver_classes()).items()}
         for driver in self.drivers.values():
             driver.request_evaluation = self.async_request_evaluation
+            driver.attach(self.room_routines)
         self.actions = ActionRunner(hass)
         # Inputs from Home Assistant, kept by the adapters (from async_start).
         self.conditions: dict[str, ConditionAnswer] = {}
@@ -224,6 +228,8 @@ class GlanceGlowRuntime:
         await self._async_remove_stale_entities()
         await self._async_start_adapters()
         self._subscribe_buttons()
+        self.room_routines.async_listen()
+        self._unsubs.append(self.room_routines.async_add_listener(self.async_request_evaluation))
         self._unsubs.append(async_track_time_interval(
             self.hass, self._backstop, timedelta(minutes=BACKSTOP_INTERVAL_MINUTES),
             name=f"{DOMAIN} backstop"))
@@ -245,6 +251,10 @@ class GlanceGlowRuntime:
             return
         if fetch and self.calendar_adapter is not None:
             await self.calendar_adapter.async_refresh()
+        # Room Routines may have loaded after this entry: read its rooms now (each call bounded).
+        await self.room_routines.async_refresh()
+        if self._stopped:
+            return
         self._ready = True
         await self.async_evaluate()
 
@@ -264,6 +274,7 @@ class GlanceGlowRuntime:
             await self._async_stop_adapters()
             for driver in self.drivers.values():
                 await driver.async_stop()
+            self.room_routines.async_stop()
             await self.actions.async_stop()
             if self._can_save and self.state.writable:
                 await self._store.async_save(self.state.to_dict())
@@ -711,5 +722,12 @@ class GlanceGlowRuntime:
 
     @callback
     def _backstop(self, _now: datetime) -> None:
+        if not self._ready or self._stopped:
+            return
+        self.entry.async_create_task(self.hass, self._async_backstop(), f"{DOMAIN} backstop")
+
+    async def _async_backstop(self) -> None:
+        """Room Routines' rooms read again (a missed event), then an evaluation."""
+        await self.room_routines.async_refresh()
         self.async_request_evaluation()
 
