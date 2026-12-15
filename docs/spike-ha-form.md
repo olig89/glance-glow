@@ -1,7 +1,8 @@
 # Spike GG-00: `ha-form` in a custom panel
 
-Status: source reading done (15 Dec 2026); **visual check pending** (a parent session runs the
-throwaway page in a browser and adds screenshots and findings below).
+Status: done, 15 Dec 2026: source reading, then a visual check in a browser on the throwaway
+instance. Every field type works as is; no custom fallback is needed beyond the three pieces the
+plan already accepts (look editor with Test, block stack, error-path mapper).
 
 Question: can the sidebar page draw every block's settings with Home Assistant's own `ha-form`
 (plan, "Schema and editor"), and what does each field type need?
@@ -120,15 +121,15 @@ HA 2026.9.3 with frontend 20260826.7, throwaway instance.
 
 | Case | Visual check |
 |---|---|
-| Loader (`ha-form` defined on a direct page load) | pending (parent session) |
-| condition | pending (parent session) |
-| action | pending (parent session) |
-| object + multiple, nested look dialog, reorder | pending (parent session) |
-| object single (look) | pending (parent session) |
-| color_rgb | pending (parent session) |
-| text | pending (parent session) |
-| time | pending (parent session) |
-| duration | pending (parent session) |
-| error display | pending (parent session) |
+| Loader (`ha-form` defined on a direct page load) | Works: loading `/gg-spike` directly (straight after login) found `ha-form` already defined. |
+| condition | Works: the condition list renders (collapsed rows, drag handle, add) and emits a list of conditions. |
+| action | Works: renders like the automation editor's action list. |
+| object + multiple, nested look dialog, reorder | Works: rows with drag handles, edit and delete; editing a row opens a dialog, and its nested look opens a second dialog. A change made there (flash on) saved back through both dialogs into the stored value. |
+| object single (look) | Works: a summary row (`0, 200, 80 · 80% · pulse · true`) with edit and clear; the dialog has colour, a brightness slider, an effect select and a flash toggle. |
+| color_rgb | Works: a colour bar that opens the picker; value `[r, g, b]`. |
+| text | Works. |
+| time | Works: hh:mm:ss, or hh:mm without seconds. |
+| duration | Works: hh:mm:ss, optionally with days. |
+| error display | As read in the source: a base error shows at the top and a top-level field's error under that field; a row error (`kinds[1].pattern`) only shows when the page maps it onto the top-level key, so the error-path mapper is needed. |
 
 The latest release was checked in source only; no HA 2026.12 instance was started.
