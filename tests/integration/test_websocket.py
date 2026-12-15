@@ -84,7 +84,8 @@ async def test_subscribe_admin_snapshot_then_changes(hass: HomeAssistant, entry,
     first = (await client.receive_json())["event"]
     assert first["version"] == VERSION
     assert first["set_up"] and first["admin"]
-    assert first["running"] is False  # until the runtime exists
+    assert first["running"] is True
+    assert first["alerts"][0]["mode"] == "log_only"  # new alerts start in log only
     assert [a["id"] for a in first["alerts"]] == ["washer_abc123", "bins_def456"]
     washer = first["alerts"][0]
     assert washer["config"]["blocks"][0]["kind"] == "stub_input"
@@ -182,7 +183,11 @@ async def test_catalogue_lists_every_registered_kind(hass: HomeAssistant, entry,
     assert result["states"] == ["off", "scheduled", "running", "heads_up", "needs_you"]
     assert result["new_alert_mode"] == "log_only"
     assert result["default_looks"]["needs_you"]["color"] == [255, 0, 0]
-    assert result["starting_points"] == []
+    from custom_components.glance_glow.core.starting_points import starting_points
+
+    assert result["starting_points"] == starting_points()
+    assert len(result["starting_points"]) == 4
+    assert all("id" not in b for p in result["starting_points"] for b in p["blocks"])
 
 
 async def test_catalogue_of_the_shipped_kinds(hass: HomeAssistant, hass_ws_client) -> None:
@@ -354,20 +359,64 @@ async def test_save_house_refuses_bad_blocks_and_snooze(hass: HomeAssistant, ent
 # ---- the running house -------------------------------------------------------------------------
 
 
-async def test_set_mode_and_test_wait_for_the_runtime(hass: HomeAssistant, entry, hass_ws_client) -> None:
+async def test_set_mode(hass: HomeAssistant, entry, hass_ws_client) -> None:
     client = await hass_ws_client(hass)
-    response = await _call(client, type=f"{DOMAIN}/set_mode", alert_id="washer_abc123", mode="live")
-    assert response["error"]["code"] == "not_available"
+    assert await _ok(client, type=f"{DOMAIN}/set_mode", alert_id="washer_abc123", mode="live")
+    assert entry.runtime_data.state.alert("washer_abc123").mode.value == "live"
+    await client.send_json_auto_id({"type": f"{DOMAIN}/subscribe"})
+    await client.receive_json()
+    washer = (await client.receive_json())["event"]["alerts"][0]
+    assert washer["mode"] == "live"
     response = await _call(client, type=f"{DOMAIN}/set_mode", alert_id="nope", mode="live")
     assert response["error"]["code"] == "unknown_alert"
-    response = await _call(client, type=f"{DOMAIN}/test", alert_id="washer_abc123",
-                           state="needs_you", look={"color": [1, 2, 3]})
-    assert response["error"]["code"] == "not_available"
+
+
+async def test_test_override(hass: HomeAssistant, entry, hass_ws_client) -> None:
+    client = await hass_ws_client(hass)
+    result = await _ok(client, type=f"{DOMAIN}/test", alert_id="washer_abc123",
+                       state="needs_you", look={"color": [1, 2, 3], "brightness": 50})
+    assert result["ok"] and result["until"]
+    test = entry.runtime_data.tests["washer_abc123"]
+    assert test.state.value == "needs_you"
+    assert test.looks.looks[0].color == (1, 2, 3)
     result = await _ok(client, type=f"{DOMAIN}/test", alert_id="washer_abc123",
                        state="needs_you", look={"color": [1, 2]})
     assert result["ok"] is False and result["errors"][0]["path"] == "look"
     response = await _call(client, type=f"{DOMAIN}/test", alert_id="washer_abc123", state="off")
     assert response["error"]["code"] == "invalid_format"
+
+
+async def test_mode_and_test_need_a_running_entry(hass: HomeAssistant, entry, hass_ws_client) -> None:
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    client = await hass_ws_client(hass)
+    response = await _call(client, type=f"{DOMAIN}/set_mode", alert_id="washer_abc123", mode="live")
+    assert response["error"]["code"] == "not_available"
+    response = await _call(client, type=f"{DOMAIN}/test", alert_id="washer_abc123",
+                           state="needs_you")
+    assert response["error"]["code"] == "not_available"
+
+
+async def test_conditions_are_validated_by_home_assistant(hass: HomeAssistant, entry, hass_ws_client) -> None:
+    client = await hass_ws_client(hass)
+    bad = {**ALERT, "blocks": [{"id": "in_1", "kind": "stub_input", "settings": {
+        "when": [{"condition": "numeric_state", "entity_id": "sensor.level", "above": "lots"}]}}]}
+    result = await _ok(client, type=f"{DOMAIN}/save_alert", alert=bad)
+    assert result["ok"] is False
+    assert [e["path"] for e in result["errors"]] == ["blocks[0].when"]
+    result = await _ok(client, type=f"{DOMAIN}/save_house", default_snooze_minutes=60,
+                       house_blocks=[{"kind": "night_stub_with_when", "settings": {}}])
+    assert result["ok"] is True  # unknown kinds aren't validated (kept as they are)
+
+
+async def test_block_order_is_saved_as_given(hass: HomeAssistant, entry, hass_ws_client) -> None:
+    """The first reaction that handles a press wins: the order the page sends is the order
+    stored, whatever the stages (the page groups by stage for display only)."""
+    client = await hass_ws_client(hass)
+    blocks = [ALERT["blocks"][2], ALERT["blocks"][1], ALERT["blocks"][0]]  # output, ack, input
+    result = await _ok(client, type=f"{DOMAIN}/save_alert", alert={**ALERT, "blocks": blocks})
+    assert result["ok"]
+    assert [b["id"] for b in entry.options["alerts"][0]["blocks"]] == ["out_1", "ack_1", "in_1"]
 
 
 # ---- history -------------------------------------------------------------------------------------
