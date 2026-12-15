@@ -122,16 +122,55 @@ def test_acknowledged_then_a_restart_and_pruning() -> None:
     acked = run(house, at(2, 19), PAPER, first.runtime, press=GESTURE_ACKNOWLEDGE)
     assert shown(acked).state is AlertState.OFF
     assert acked.runtime.alert("bins").blocks["cal"]["acked"] == [
-        [shown(first).key, at(2, 19).isoformat()]]
+        [shown(first).key, at(2, 19).isoformat(), at(2, 19).isoformat()]]
     restored = RuntimeState.from_dict(acked.runtime.to_dict())
     after = run(house, at(3, 8), PAPER, restored, restart=True)
     assert shown(after).state is AlertState.OFF
     # The event moves to another day: a new occurrence, shown again.
     moved = [all_day("Paper collection", date(2026, 12, 4))]
     assert shown(run(house, at(3, 18), moved, after.runtime)).state is AlertState.HEADS_UP
-    # Seven days on, the acknowledged entry is pruned.
-    later = run(house, at(9, 19, 1), (), after.runtime)
+    # Seven days after the occurrence was last in its window (3 Dec, 08:00), the entry goes.
+    kept = run(house, at(10, 7, 59), (), after.runtime)
+    assert len(kept.runtime.alert("bins").blocks["cal"]["acked"]) == 1
+    later = run(house, at(10, 8, 1), (), after.runtime)
     assert later.runtime.alert("bins").blocks["cal"]["acked"] == []
+
+
+def test_an_acknowledgement_lasts_as_long_as_its_occurrence() -> None:
+    # Shown 10 days ahead and acknowledged on the first day: still hidden on day 9 and on the
+    # day itself, because the occurrence was in its window all along.
+    house = bins(days_before=10, backstop=None)
+    events = [all_day("Paper", date(2026, 12, 13))]
+    first = run(house, at(3, 18), events)
+    assert shown(first).state is AlertState.HEADS_UP
+    result = run(house, at(3, 19), events, first.runtime, press=GESTURE_ACKNOWLEDGE)
+    for day in range(4, 14):
+        result = run(house, at(day, 12), events, result.runtime)
+        assert shown(result).state is AlertState.OFF, day
+    assert len(result.runtime.alert("bins").blocks["cal"]["acked"]) == 1
+
+
+def test_a_stale_calendar_holds_the_last_occurrence_until_its_window_ends() -> None:
+    house = bins()
+    first = run(house, at(2, 18), PAPER)
+    s = shown(first)
+    # Restart: no events yet and the calendar unavailable: the same occurrence, same since.
+    restored = RuntimeState.from_dict(first.runtime.to_dict())
+    held = run(house, at(2, 21), (), restored, restart=True, status="calendar.x is unavailable")
+    h = shown(held)
+    assert (h.state, h.key, h.since) == (AlertState.HEADS_UP, s.key, s.since)
+    assert h.looks == s.looks and h.reason.startswith("Paper tomorrow")
+    # The events arrive: the same occurrence (no new since, so no flash).
+    back = shown(run(house, at(2, 22), PAPER, held.runtime))
+    assert (back.key, back.since, back.reason) == (s.key, s.since, "Paper tomorrow")
+    # Fresh events without it: off. Stale past the window's end (the backstop): off.
+    assert shown(run(house, at(2, 22), (), held.runtime)).state is AlertState.OFF
+    assert shown(run(house, at(3, 10), (), held.runtime, status="stale")).state \
+        is AlertState.OFF
+    # An acknowledged occurrence isn't held.
+    acked = run(house, at(2, 19), PAPER, first.runtime, press=GESTURE_ACKNOWLEDGE)
+    assert shown(run(house, at(2, 20), (), acked.runtime, status="stale")).state \
+        is AlertState.OFF
 
 
 def test_all_day_events_across_the_spring_dst_night() -> None:

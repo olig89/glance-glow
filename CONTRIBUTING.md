@@ -75,8 +75,10 @@ alert is live).
 
 Context worth knowing: `ctx.shown` is what the alert shows now (set for `render` and `next_run`
 only: a Timeout needs the current `since`); `ctx.previous` is what it showed last time;
-`ctx.calendar_status()` says why this block's calendar events may be stale (None when fresh);
-`ctx.restart` is True on the first evaluation after a start.
+`ctx.calendar_status()` says why this block's calendar events may be stale (None when fresh; also
+set before the first successful fetch since the start, so an input can hold what it showed);
+`ctx.restart` is True on the first evaluation after a start, which runs once Home Assistant has
+started.
 
 Rules the engine relies on:
 - A `Proposal`'s `key` names the occurrence. Acknowledging hides it until the key changes; keep

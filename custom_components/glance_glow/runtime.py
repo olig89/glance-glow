@@ -6,7 +6,10 @@ decisions to the output drivers, carries out effects, and tells listeners (entit
 what changed.
 
 Order at start: restore the stored runtime state, build the house, start the adapters (so the
-first evaluation has answers), then the first evaluation with ``restart`` (catch-up, no flashes).
+first evaluation has answers), then, **once Home Assistant has started** (other integrations'
+entities, calendars above all, are loaded by then), fetch the calendars (bounded) and run the first
+evaluation with ``restart`` (catch-up, no flashes). Until then nothing is evaluated: a light keeps
+what it showed before the restart.
 
 Options changes don't reload: the house is rebuilt in place, keeping runtime state and the
 drivers' last-sent looks. Only adding or removing an alert reloads the entry (its entities and
@@ -36,6 +39,7 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import (
     CALLBACK_TYPE,
     Context,
+    CoreState,
     Event,
     EventStateChangedData,
     HomeAssistant,
@@ -49,6 +53,7 @@ from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
 )
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -168,7 +173,10 @@ class GlanceGlowRuntime:
         self.tests: dict[str, TestOverride] = {}
         self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY)
         self._can_save = True
+        self._saved: RuntimeState | None = None  # the state last handed to the store
         self._restart = True  # the first evaluation after a start
+        self._ready = False  # the first evaluation may run (Home Assistant has started)
+        self._started_unsub: CALLBACK_TYPE | None = None
         self._lock = asyncio.Lock()
         self._requested = False
         self._stopped = False
@@ -187,15 +195,37 @@ class GlanceGlowRuntime:
         self._prune_runtime()
         await self._async_remove_stale_entities()
         await self._async_start_adapters()
-        await self.async_evaluate()
         self._subscribe_buttons()
         self._unsubs.append(async_track_time_interval(
             self.hass, self._backstop, timedelta(minutes=BACKSTOP_INTERVAL_MINUTES),
             name=f"{DOMAIN} backstop"))
+        if self.hass.state is CoreState.running:
+            await self._async_first_evaluation(fetch=False)  # the adapters just fetched
+        else:
+            self._started_unsub = async_at_started(self.hass, self._at_started)
+
+    @callback
+    def _at_started(self, _hass: HomeAssistant) -> None:
+        self._started_unsub = None
+        self.entry.async_create_task(self.hass, self._async_first_evaluation(fetch=True),
+                                     f"{DOMAIN} first evaluation")
+
+    async def _async_first_evaluation(self, fetch: bool) -> None:
+        """After Home Assistant has started: calendars fetched (each call bounded), then the
+        restart evaluation."""
+        if self._stopped:
+            return
+        if fetch and self.calendar_adapter is not None:
+            await self.calendar_adapter.async_refresh()
+        self._ready = True
+        await self.async_evaluate()
 
     async def async_stop(self) -> None:
         async with self._lock:
             self._stopped = True
+            if self._started_unsub is not None:
+                self._started_unsub()
+                self._started_unsub = None
             for unsub in self._unsubs:
                 unsub()
             self._unsubs.clear()
@@ -223,6 +253,7 @@ class GlanceGlowRuntime:
                           "it untouched", exc_info=True)
             self._can_save = False
             return
+        self._saved = self.state if stored else None
         if not self.state.writable:
             _LOGGER.warning("Runtime state was written by a newer version of Glance Glow; "
                             "running from memory and leaving it untouched")
@@ -288,16 +319,21 @@ class GlanceGlowRuntime:
         return new_ids != {a.id for a in self.house.alerts}
 
     async def async_apply_options(self, options: Mapping[str, Any]) -> None:
-        """Rebuild the house in place: runtime state and the drivers' caches are kept."""
-        self.house = house_from_options(options)
-        self._prune_runtime()
-        await self.actions.async_prune(
-            {b.id for a in self.house.alerts for b in a.blocks}
-            | {b.id for b in self.house.house_blocks})
-        await self._async_update_adapters()
-        self._subscribe_buttons()
-        self._rename_devices()
-        await self.async_evaluate()
+        """Rebuild the house in place: runtime state and the drivers' caches are kept. Under the
+        runtime's lock, so no evaluation or press sees a half-built house."""
+        async with self._lock:
+            if self._stopped:
+                return
+            self.house = house_from_options(options)
+            self._prune_runtime()
+            await self.actions.async_prune(
+                {b.id for a in self.house.alerts for b in a.blocks}
+                | {b.id for b in self.house.house_blocks})
+            await self._async_update_adapters()
+            self._subscribe_buttons()
+            self._rename_devices()
+            self._requested = False
+            await self._async_evaluate_locked(None)
 
     def device_for(self, alert_id: str) -> dr.DeviceEntry | None:
         """The alert's device (one per alert), if it has been created."""
@@ -373,7 +409,7 @@ class GlanceGlowRuntime:
     @callback
     def async_request_evaluation(self) -> None:
         """Evaluate soon. Requests that arrive before it starts share one evaluation."""
-        if self._requested or self._stopped:
+        if self._requested or self._stopped or not self._ready:
             return
         self._requested = True
         # Not eager: requests made in the same pass of the event loop share the evaluation.
@@ -429,6 +465,7 @@ class GlanceGlowRuntime:
         async with self._lock:
             self.state = self.state.with_mode(alert_id, mode)
             await self._async_evaluate_locked(None)
+            self._save()
 
     async def async_test(self, alert_id: str, state: AlertState,
                          looks: LookSet | None = None) -> TestOverride:
@@ -444,8 +481,8 @@ class GlanceGlowRuntime:
         return test
 
     async def _async_evaluate_locked(self, press: Press | None) -> EngineResult | None:
-        if self._stopped:
-            return None
+        if self._stopped or not self._ready:
+            return None  # stopped, or Home Assistant hasn't started yet
         at = now()
         self.tests = {k: t for k, t in self.tests.items() if t.expires_at > at}
         restart = self._restart
@@ -488,7 +525,10 @@ class GlanceGlowRuntime:
                 self.state = self.state.with_lit(kind, tuple(new_lit))
 
     def _save(self) -> None:
-        if self._can_save and self.state.writable:
+        """Save (debounced) when the runtime state, ``lit`` included, changed since the last
+        save."""
+        if self._can_save and self.state.writable and self.state != self._saved:
+            self._saved = self.state
             self._store.async_delay_save(self._data_to_save, SAVE_DELAY)
 
     def _data_to_save(self) -> dict[str, Any]:

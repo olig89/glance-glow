@@ -13,14 +13,23 @@ looks (kind order, 3 s). A kind without a look uses the alert's look for the sta
 
 The **occurrence** is (day, kinds, titles): that is the key, so a moved event (another day) or a
 kind joining is a new occurrence. ``since`` is when it started showing. ``consume`` (an
-acknowledge) adds the key to the block's own acknowledged set, pruned after 7 days. Days are
-looked at in order; an acknowledged day lets a later one show.
+acknowledge) adds the key to the block's own acknowledged set. An acknowledgement lasts as long as
+its occurrence: an entry is pruned only once its occurrence hasn't been in its window for 7 days.
+Days are looked at in order; an acknowledged day lets a later one show.
+
+**Stale calendars.** The block keeps the occurrence it last proposed (``held``: key, state, since,
+reason, looks and the end of its window) in its slice. While its events may be stale
+(``ctx.calendar_status()`` is set: a failed fetch, an unavailable calendar, or no successful fetch
+since the start) and the events it has propose nothing, it goes on proposing that occurrence until
+its window ends. So a restart while the calendar integration is still loading neither turns the
+light off nor flashes it when the events arrive (the same occurrence keeps its ``since``).
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from collections.abc import Collection, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any, ClassVar
 
@@ -43,6 +52,7 @@ from ._common import STATE_OPTIONS, iso, parse_dt
 from .base import BlockKind, CalendarNeed, EvalContext, Needs, Proposed, Slice, Stage
 
 ACK_KEEP = timedelta(days=7)
+SEEN_EVERY = timedelta(hours=1)  # "last seen" is refreshed at most this often (fewer saves)
 MATCH_PREFIX = "prefix"
 MATCH_REGEX = "regex"
 STALE = " (calendar not refreshed)"
@@ -142,15 +152,13 @@ class Calendar(BlockKind):
 
     # --- hooks -----------------------------------------------------------------------------------
 
-    def propose(self, ctx: EvalContext) -> Proposed:
-        acked = _pruned(ctx.slice.get("acked"), ctx.now)
-        data = {"acked": acked}
+    def _occurrences(self, ctx: EvalContext) -> tuple[list[tuple[str, Proposal, datetime]],
+                                                      list[str]]:
+        """Every occurrence whose window holds now, in day order: (key, proposal, window end).
+        Reasons without the stale note."""
         days, unmatched = self._days(ctx)
-        notes = [f"no kind matched: {title}" for title in unmatched]
-        status = ctx.calendar_status()
-        if status:
-            notes.append(f"calendar: {status}")
-        acked_keys = {key for key, _ in acked}
+        found_now: list[tuple[str, Proposal, datetime]] = []
+        state = AlertState(self.settings.get("state", AlertState.HEADS_UP.value))
         for day in sorted(days):
             start, end = self.window(ctx, day)
             if not start <= ctx.now < end:
@@ -160,18 +168,40 @@ class Calendar(BlockKind):
             titles = sorted({title for _, title in found})
             kinds = [self.settings["kinds"][i] for i in indexes]
             key = f"{day.isoformat()}|{'+'.join(k['pattern'] for k in kinds)}|{'+'.join(titles)}"
+            proposal = Proposal(self.id, state, key, start, self._reason(kinds, day, ctx.today),
+                                self._looks(ctx, kinds, state))
+            found_now.append((key, proposal, end))
+        return found_now, unmatched
+
+    def propose(self, ctx: EvalContext) -> Proposed:
+        occurrences, unmatched = self._occurrences(ctx)
+        acked = _pruned(ctx.slice.get("acked"), ctx.now, {key for key, _, _ in occurrences})
+        notes = [f"no kind matched: {title}" for title in unmatched]
+        status = ctx.calendar_status()
+        if status:
+            notes.append(f"calendar: {status}")
+        acked_keys = {entry[0] for entry in acked}
+        held = _held(ctx.slice.get("held"), ctx.now, self.id)
+        for key, proposal, end in occurrences:
             if key in acked_keys:
                 continue
-            state = AlertState(self.settings.get("state", AlertState.HEADS_UP.value))
-            reason = self._reason(kinds, day, ctx.today) + (STALE if status else "")
-            proposal = Proposal(self.id, state, key, start, reason, self._looks(ctx, kinds, state))
+            data = {"acked": acked, "held": _hold(proposal, end)}
+            if status:
+                proposal = replace(proposal, reason=proposal.reason + STALE)
             return Proposed(proposal, data, tuple(notes))
-        return Proposed(None, data, tuple(notes))
+        if status and held is not None and held.key not in acked_keys:
+            # The events may be stale (or not fetched yet since the start): keep showing what
+            # was shown until its window ends, rather than turning the light off.
+            notes.append("holding the last occurrence until the calendar is back")
+            return Proposed(replace(held, reason=held.reason + STALE),
+                            {"acked": acked, "held": ctx.slice.get("held")}, tuple(notes))
+        return Proposed(None, {"acked": acked}, tuple(notes))
 
     def consume(self, ctx: EvalContext, proposal: Proposal) -> Slice:
-        acked = _pruned(ctx.slice.get("acked"), ctx.now)
-        if proposal.key not in {key for key, _ in acked}:
-            acked.append([proposal.key, iso(ctx.now)])
+        acked = _pruned(ctx.slice.get("acked"), ctx.now, {proposal.key})
+        if proposal.key not in {entry[0] for entry in acked}:
+            stamp = iso(ctx.now)
+            acked.append([proposal.key, stamp, stamp])
         return {**ctx.slice, "acked": acked}
 
     def needs(self) -> Needs:
@@ -209,15 +239,47 @@ class Calendar(BlockKind):
         return LookSet(tuple(looks))
 
 
-def _pruned(acked: Any, now: datetime) -> list[list[str]]:
-    """The acknowledged set without entries older than ``ACK_KEEP``."""
+def _pruned(acked: Any, now: datetime, current: Collection[str]) -> list[list[str]]:
+    """The acknowledged set, ``[key, acknowledged at, last seen]`` each. An entry whose
+    occurrence is in its window now (``current``) is kept and seen now (refreshed every
+    ``SEEN_EVERY``); one that hasn't been seen for ``ACK_KEEP`` is dropped. An acknowledgement
+    lasts as long as its occurrence."""
     out = []
     for item in acked or ():
         try:
-            key, at = item
-            when = parse_dt(at)
+            key, at, *rest = item
+            seen_text = rest[0] if rest else at
+            seen = parse_dt(seen_text)
+            parse_dt(at)
         except (TypeError, ValueError):
             continue
-        if when is not None and now - when < ACK_KEEP:
-            out.append([key, at])
+        if seen is None:
+            continue
+        if key in current:
+            out.append([key, at, iso(now) if now - seen >= SEEN_EVERY else seen_text])
+        elif now - seen < ACK_KEEP:
+            out.append([key, at, seen_text])
     return out
+
+
+def _hold(proposal: Proposal, until: datetime) -> dict[str, Any]:
+    """The occurrence as kept in the slice (``held``), to show while the calendar is stale."""
+    return {"key": proposal.key, "state": proposal.state.value, "since": iso(proposal.since),
+            "reason": proposal.reason,
+            "looks": proposal.looks.to_dict() if proposal.looks else None, "until": iso(until)}
+
+
+def _held(data: Any, now: datetime, block_id: str) -> Proposal | None:
+    """The kept occurrence, if its window hasn't ended (None if unreadable)."""
+    if not isinstance(data, Mapping):
+        return None
+    try:
+        until = parse_dt(data["until"])
+        if until is None or now >= until:
+            return None
+        looks = data.get("looks")
+        return Proposal(block_id, AlertState(data["state"]), data["key"],
+                        parse_dt(data["since"]) or now, data.get("reason") or "",
+                        LookSet.from_dict(looks) if looks else None)
+    except (KeyError, TypeError, ValueError):
+        return None

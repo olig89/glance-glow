@@ -7,26 +7,29 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
-from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.core import CoreState, HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 from zoneinfo import ZoneInfo
 
 from custom_components.glance_glow.adapters.calendar import parse_calendar_events
-from custom_components.glance_glow.core.model import AlertState, CalendarEvent
+from custom_components.glance_glow.const import STORE_KEY
+from custom_components.glance_glow.core.model import AlertState, CalendarEvent, Mode
+from custom_components.glance_glow.core.state import AlertRuntime, RuntimeState
 from custom_components.glance_glow.runtime import GlanceGlowRuntime
 
-from .helpers import alert, block, house, setup_entry
+from .helpers import RecordingDriver, alert, block, house, setup_entry, stored
 
-TZ = ZoneInfo("Europe/Tallinn")
+TZ = ZoneInfo("Europe/Berlin")
 CAL = "calendar.waste_collection"
 
 
 def test_parse_all_day_timed_multi_day_and_naive() -> None:
     response = {CAL: {"events": [
         {"start": "2026-12-16", "end": "2026-12-17", "summary": "Paper"},
-        {"start": "2026-12-16T07:00:00+02:00", "end": "2026-12-16T08:00:00+02:00",
+        {"start": "2026-12-16T07:00:00+01:00", "end": "2026-12-16T08:00:00+01:00",
          "summary": "Mixed"},
         {"start": "2026-12-18", "end": "2026-12-21", "summary": "Holiday"},
         {"start": "2026-12-17T06:30:00", "end": "2026-12-17T07:00:00", "summary": "Bio"},
@@ -80,7 +83,7 @@ def bins() -> dict:
 
 @pytest.fixture
 async def calendar_house(hass: HomeAssistant, freezer):
-    await hass.config.async_set_time_zone("Europe/Tallinn")
+    await hass.config.async_set_time_zone("Europe/Berlin")
     freezer.move_to(datetime(2026, 12, 15, 17, 59, tzinfo=TZ))
     fake = FakeCalendar(hass)
     fake.events = [{"start": "2026-12-16", "end": "2026-12-17", "summary": "Paper"}]
@@ -155,3 +158,53 @@ async def test_the_window_moves_at_midnight(hass: HomeAssistant, calendar_house:
     assert datetime.fromisoformat(calendar_house.calls[-1]["start_date_time"]) == \
         datetime(2026, 12, 16, tzinfo=TZ)
     assert dt_util.now().date() == date(2026, 12, 16)
+
+
+@pytest.mark.usefixtures("stub_runtime")
+async def test_a_restart_before_the_calendar_loads_keeps_the_light_and_never_flashes(
+        hass: HomeAssistant, hass_storage, calendar_house: FakeCalendar, freezer) -> None:
+    """GG-14: the first evaluation waits for Home Assistant to start; a calendar that isn't
+    there yet holds the stored occurrence, and its arrival changes nothing on the light."""
+    options = house(alert("bins", block("cal", "calendar", calendar=CAL,
+                                        kinds=[{"pattern": "Paper", "name": "Paper"}],
+                                        days_before=1, show_at="18:00:00"),
+                          block("light", "flash_light", lights=["light.indicator_1"])))
+    stored(hass_storage, RuntimeState(alerts={"bins": AlertRuntime(mode=Mode.LIVE)}))
+    freezer.move_to(datetime(2026, 12, 15, 18, 30, tzinfo=TZ))
+    entry = await setup_entry(hass, options)
+    before = entry.runtime_data.view("bins").shown
+    assert before.state is AlertState.HEADS_UP
+    first = RecordingDriver.instances[-1]
+    looks = first.sent["light.indicator_1"][0]
+    assert looks is not None
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass_storage[STORE_KEY]["data"]["lit"] == {"light": ["light.indicator_1"]}
+
+    # Home Assistant restarts; the calendar integration hasn't loaded yet.
+    hass.set_state(CoreState.not_running)
+    hass.states.async_remove(CAL)
+    freezer.tick(timedelta(minutes=5))
+    calls = len(calendar_house.calls)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    driver = RecordingDriver.instances[-1]
+    assert driver is not first
+    assert driver.applies == []  # nothing evaluated before Home Assistant has started
+    assert len(calendar_house.calls) == calls  # nor fetched
+
+    hass.set_state(CoreState.running)
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await hass.async_block_till_done()
+    runtime: GlanceGlowRuntime = entry.runtime_data
+    shown = runtime.view("bins").shown
+    assert (shown.state, shown.key, shown.since) == (before.state, before.key, before.since)
+    assert driver.sends == [("light.indicator_1", looks, False, True)]  # same look, no flash
+    assert "not fetched yet" not in runtime.calendar_status["cal"]  # it tried, and said why
+
+    hass.states.async_set(CAL, "off")  # the calendar arrives: the same occurrence
+    await hass.async_block_till_done()
+    assert "cal" not in runtime.calendar_status
+    shown = runtime.view("bins").shown
+    assert (shown.key, shown.since, shown.reason) == (before.key, before.since, "Paper tomorrow")
+    assert driver.sends == [("light.indicator_1", looks, False, True)]
