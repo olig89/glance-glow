@@ -183,6 +183,32 @@ def test_the_acknowledged_set_is_pruned_after_seven_days() -> None:
     assert sim.runtime.alert("dish").blocks["ack"]["acked"] == []
 
 
+def test_an_acknowledgement_lasts_as_long_as_its_occurrence() -> None:
+    sim = Sim(dishwasher(block("ack", "acknowledge")))
+    sim.step("Finished")
+    sim.step("Finished", press=GESTURE_PRESS)
+    for _ in range(10):  # ten days, still finished: still acknowledged
+        assert sim.shown("Finished", minutes=24 * 60).state is AlertState.OFF
+    [entry] = sim.runtime.alert("dish").blocks["ack"]["acked"]
+    assert entry[3] == sim.now.isoformat()  # last seen today
+    sim.step("Run", minutes=60)
+    assert len(sim.runtime.alert("dish").blocks["ack"]["acked"]) == 1  # kept for 7 days more
+    sim.step("Run", minutes=7 * 24 * 60)
+    assert sim.runtime.alert("dish").blocks["ack"]["acked"] == []
+
+
+def test_an_old_acknowledged_entry_without_last_seen_is_read() -> None:
+    sim = Sim(dishwasher(block("ack", "acknowledge")))
+    sim.step("Finished")
+    sim.step("Finished", press=GESTURE_PRESS)
+    source, key, at, _seen = sim.runtime.alert("dish").blocks["ack"]["acked"][0]
+    old = sim.runtime.alert("dish")
+    sim.runtime = sim.runtime.with_alert("dish", type(old)(
+        mode=old.mode, state=old.state, since=old.since, shown=old.shown,
+        blocks={**old.blocks, "ack": {"acked": [[source, key, at]]}}))
+    assert sim.shown("Finished", minutes=8 * 24 * 60).state is AlertState.OFF
+
+
 # --- Snooze ----------------------------------------------------------------------------------------
 
 
@@ -299,7 +325,7 @@ def test_log_only_reports_what_would_happen_and_changes_nothing() -> None:
     idle = sim.step("Ready", press=GESTURE_PRESS)
     [action] = actions(idle)
     assert action.dry_run is True
-    assert any(isinstance(e, Log) and e.dry_run and "would be handled by run_action" in e.message
+    assert any(isinstance(e, Log) and e.dry_run and "would be handled by Run an action" in e.message
                for e in idle.effects)
     assert idle.claims["light"][0].live is False and idle.decisions == {"light": {}}
     sim.step("Finished")
@@ -319,6 +345,20 @@ def test_off_shows_off_and_holds_nothing() -> None:
     assert result.press_handled is False and actions(result) == []
     assert result.runtime.alert("dish").blocks == {}
     assert result.decisions == {"light": {}}
+
+
+def test_off_forgets_what_the_inputs_remember_but_keeps_acknowledgements() -> None:
+    sim = Sim(stack())
+    sim.step("Finished")
+    sim.step("Finished", press=GESTURE_PRESS)
+    blocks = sim.runtime.alert("dish").blocks
+    assert {"done", "ack"} <= set(blocks)
+    acked = blocks["ack"]
+    sim.runtime = sim.runtime.with_mode("dish", Mode.OFF)
+    sim.step("Finished")
+    kept = sim.runtime.alert("dish").blocks
+    assert not {"sched", "run", "done"} & set(kept)  # the inputs' slices are gone
+    assert kept["ack"] == acked  # the acknowledged set stays
 
 
 def test_live_presses_change_state_at_once() -> None:

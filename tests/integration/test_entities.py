@@ -133,7 +133,7 @@ async def test_a_press_in_each_mode(hass: HomeAssistant, hass_storage, started) 
     await hass.async_block_till_done()
     assert calls == []  # log only: nothing runs
     presses = [e.data for e in events if e.data["kind"] == "press"]
-    assert presses[-1]["message"] == ("press in off: would be handled by run_action (log only) "
+    assert presses[-1]["message"] == ("press in Off: would be handled by Run an action (log only) "
                                       f"(from {BUTTON})")
     assert presses[-1]["entity_id"] == "sensor.dishwasher"
     assert driver.flashes == []
@@ -143,7 +143,7 @@ async def test_a_press_in_each_mode(hass: HomeAssistant, hass_storage, started) 
     await hass.async_block_till_done()
     assert len(calls) == 1
     presses = [e.data for e in events if e.data["kind"] == "press"]
-    assert presses[-1]["message"] == f"press in off: done, now off (from {BUTTON})"
+    assert presses[-1]["message"] == f"press in Off: done, now Off (from {BUTTON})"
     assert driver.flashes == [["light.indicator_1"]]  # feedback for a live press
 
     await runtime.async_set_mode("dish", Mode.OFF)
@@ -248,9 +248,11 @@ async def test_logbook_lines(hass: HomeAssistant, hass_storage, started) -> None
     hass.states.async_set("sensor.dishwasher_operation_state", "finished")
     await hass.async_block_till_done()
     lines = [(e.data["kind"], e.data["message"]) for e in events]
-    assert ("state", "needs_you: Finished") in lines
-    assert any(kind == "error" and "stub_broken_input (bad) failed" in message
-               for kind, message in lines)
+    assert ("state", "Needs you (Finished)") in lines
+    # Block errors: one generic line (everyone reads the logbook); no kind, id or detail.
+    errors = [message for kind, message in lines if kind == "error"]
+    assert errors == ["A block has a problem; details on the Glance Glow page"]
+    assert entry.runtime_data.view("dish").errors  # the detail stays for the admin page
     state_line = next(e for e in events if e.data["kind"] == "state")
     device = entry.runtime_data.device_for("dish")
     assert state_line.data["entity_id"] == "sensor.dishwasher"
@@ -259,5 +261,5 @@ async def test_logbook_lines(hass: HomeAssistant, hass_storage, started) -> None
     described: dict[str, Any] = {}
     async_describe_events(hass, lambda domain, event, fn: described.setdefault(event, fn))
     line = described[EVENT_LOGBOOK](Event(EVENT_LOGBOOK, state_line.data))
-    assert line == {"name": "Dishwasher", "message": "needs_you: Finished",
+    assert line == {"name": "Dishwasher", "message": "Needs you (Finished)",
                     "entity_id": "sensor.dishwasher"}

@@ -97,6 +97,8 @@ _LOGGER = logging.getLogger(__package__)
 
 Listener = Callable[[frozenset[str]], None]
 
+BLOCK_ERROR_LINE = "A block has a problem; details on the Glance Glow page"
+
 
 def now() -> datetime:
     """The one clock of the HA layer (frozen in tests): aware, in Home Assistant's time zone."""
@@ -442,14 +444,14 @@ class GlanceGlowRuntime:
         alert_result = result.alerts.get(alert_id)
         before = alert_result.previous.state if alert_result and alert_result.previous \
             else AlertState.OFF
-        prefix = f"{gesture} in {before.value}"
+        prefix = f"{gesture} in {before.label}"  # as the engine's press messages begin
         message = next((e.message for e in result.effects if isinstance(e, Log)
                         and e.alert_id == alert_id and e.message.startswith(prefix)), None)
         mode = self.state.alert(alert_id).mode
         if mode is Mode.OFF:
             message = f"{gesture}: the alert is off"
         elif message is None and alert_result is not None:
-            message = f"{prefix}: done, now {alert_result.shown.state.value}"
+            message = f"{prefix}: done, now {alert_result.shown.state.label}"
         elif message is None:
             message = f"{gesture}: no such alert"
         if mode is Mode.LOG_ONLY and "would" in message:
@@ -559,14 +561,18 @@ class GlanceGlowRuntime:
             shown = alert_result.shown
             if previous is None or previous.state is not shown.state:
                 if previous is not None or shown.state is not AlertState.OFF:
-                    message = f"{shown.state.value}" + (f": {shown.reason}" if shown.reason else "")
+                    message = shown.state.label + (f" ({shown.reason})" if shown.reason else "")
                     self._logbook(alert_id, message, "state")
             extra = self._extra_for(alert_id)
             current = {e.describe() for e in alert_result.errors}
             current |= set(self.adapter_errors.get(alert_id, ()))
-            for message in sorted(current - extra.logged_errors):
+            new = sorted(current - extra.logged_errors)
+            for message in new:
                 _LOGGER.error("Alert %s: %s", alert_id, message)
-                self._logbook(alert_id, message, "error")
+            if new:
+                # Everyone can read the logbook: a generic line; the detail (entities, settings)
+                # is on the admin page and in the log.
+                self._logbook(alert_id, BLOCK_ERROR_LINE, "error")
             extra.logged_errors = current
 
     def _run_effects(self, result: EngineResult) -> None:

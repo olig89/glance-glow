@@ -21,7 +21,7 @@ const STATES = ["off", "scheduled", "running", "heads_up", "needs_you"];
 const STATE_LABEL = { off: "Off", scheduled: "Scheduled", running: "Running", heads_up: "Heads up", needs_you: "Needs you" };
 const MODE_LABEL = { off: "Off", log_only: "Log only", live: "Live" };
 const MODE_HELP = {
-  off: "Does nothing.",
+  off: "Off forgets what the inputs remember (a latch, a calendar day it was holding): it shows nothing and runs nothing. Acknowledgements are kept.",
   log_only: "Works out its state and writes it in the logbook, but touches no light and runs no action. New alerts start here.",
   live: "Shows on its lights and runs its actions.",
 };

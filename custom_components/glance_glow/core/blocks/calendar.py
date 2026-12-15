@@ -48,11 +48,9 @@ from ..schema import (
     Option,
     parse_time,
 )
-from ._common import STATE_OPTIONS, iso, parse_dt
+from ._common import STATE_OPTIONS, iso, parse_dt, prune_acknowledged
 from .base import BlockKind, CalendarNeed, EvalContext, Needs, Proposed, Slice, Stage
 
-ACK_KEEP = timedelta(days=7)
-SEEN_EVERY = timedelta(hours=1)  # "last seen" is refreshed at most this often (fewer saves)
 MATCH_PREFIX = "prefix"
 MATCH_REGEX = "regex"
 STALE = " (calendar not refreshed)"
@@ -240,26 +238,9 @@ class Calendar(BlockKind):
 
 
 def _pruned(acked: Any, now: datetime, current: Collection[str]) -> list[list[str]]:
-    """The acknowledged set, ``[key, acknowledged at, last seen]`` each. An entry whose
-    occurrence is in its window now (``current``) is kept and seen now (refreshed every
-    ``SEEN_EVERY``); one that hasn't been seen for ``ACK_KEEP`` is dropped. An acknowledgement
-    lasts as long as its occurrence."""
-    out = []
-    for item in acked or ():
-        try:
-            key, at, *rest = item
-            seen_text = rest[0] if rest else at
-            seen = parse_dt(seen_text)
-            parse_dt(at)
-        except (TypeError, ValueError):
-            continue
-        if seen is None:
-            continue
-        if key in current:
-            out.append([key, at, iso(now) if now - seen >= SEEN_EVERY else seen_text])
-        elif now - seen < ACK_KEEP:
-            out.append([key, at, seen_text])
-    return out
+    """The acknowledged set, ``[key, acknowledged at, last seen]`` each; ``current``: the keys
+    whose occurrence is in its window now (see ``prune_acknowledged``)."""
+    return prune_acknowledged(acked, now, {(key,) for key in current}, 1)
 
 
 def _hold(proposal: Proposal, until: datetime) -> dict[str, Any]:
