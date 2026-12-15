@@ -1,0 +1,24 @@
+{
+  "domain": "glance_glow",
+  "name": "Glance Glow",
+  "after_dependencies": [
+    "frontend",
+    "logbook",
+    "panel_custom"
+  ],
+  "codeowners": [
+    "@olig89"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "http",
+    "websocket_api"
+  ],
+  "documentation": "https://github.com/olig89/glance-glow",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/olig89/glance-glow/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.0.1"
+}
