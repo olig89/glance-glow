@@ -43,6 +43,8 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .adapters.calendar import CalendarAdapter
+from .adapters.conditions import ConditionAdapter
 from .const import (
     BACKSTOP_INTERVAL_MINUTES,
     DOMAIN,
@@ -144,11 +146,13 @@ class GlanceGlowRuntime:
             kind: cls(hass) for kind, cls in (drivers if drivers is not None
                                               else driver_classes()).items()}
         self.actions = ActionRunner(hass)
-        # Inputs from Home Assistant. The adapters (GG-07b) fill these in.
+        # Inputs from Home Assistant, kept by the adapters (from async_start).
         self.conditions: dict[str, ConditionAnswer] = {}
         self.calendars: dict[str, tuple[CalendarEvent, ...]] = {}
         self.calendar_status: dict[str, str] = {}
         self.adapter_errors: dict[str, tuple[str, ...]] = {}  # alert id -> problems
+        self.condition_adapter: ConditionAdapter | None = None
+        self.calendar_adapter: CalendarAdapter | None = None
         self.tests: dict[str, TestOverride] = {}
         self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY)
         self._can_save = True
@@ -229,13 +233,34 @@ class GlanceGlowRuntime:
                 ent_reg.async_remove(entity.entity_id)
 
     async def _async_start_adapters(self) -> None:
-        """Subscribe to what the house needs (conditions, calendars) and get first answers."""
+        """Subscribe to what the house needs (conditions, calendars) and get first answers,
+        before the first evaluation."""
+        self.condition_adapter = ConditionAdapter(self.hass, self.async_request_evaluation)
+        self.calendar_adapter = CalendarAdapter(self.hass, self.async_request_evaluation)
+        # The adapters keep these up to date in place; every evaluation reads a copy.
+        self.conditions = self.condition_adapter.answers
+        self.calendars = self.calendar_adapter.events
+        self.calendar_status = self.calendar_adapter.status
+        await self._async_update_adapters()
 
     async def _async_stop_adapters(self) -> None:
-        pass
+        if self.condition_adapter is not None:
+            self.condition_adapter.async_stop()
+        if self.calendar_adapter is not None:
+            self.calendar_adapter.async_stop()
 
     async def _async_update_adapters(self) -> None:
-        """The house changed: subscribe to what it needs now."""
+        """The house changed: subscribe to what it needs now (from settings alone)."""
+        if self.condition_adapter is None or self.calendar_adapter is None:
+            return
+        needs = self.engine.needs(self.house)
+        await self.condition_adapter.async_set_needs(needs.conditions)
+        await self.calendar_adapter.async_set_needs(needs.calendars)
+        by_block = self.condition_adapter.errors_by_block()
+        self.adapter_errors = {
+            alert.id: tuple(message for block in self.catalogue.effective_blocks(alert, self.house)
+                            for message in by_block.get(block.id, ()))
+            for alert in self.house.alerts}
 
     # --- options -------------------------------------------------------------------------------
 
