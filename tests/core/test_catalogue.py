@@ -147,3 +147,20 @@ def test_build_keeps_stored_settings_that_no_longer_validate(catalogue: Catalogu
 def test_stubs_are_what_they_say() -> None:
     assert StubAcknowledge.stages == {Stage.MODIFIER, Stage.REACTION}
     assert StubNight.runs_last and StubCalendar.example
+
+
+def test_block_kinds_are_found_once(monkeypatch) -> None:
+    """Finding the kinds lists a folder and imports modules: Home Assistant does it once in an
+    executor at setup; later calls (on the event loop) must not touch the disk."""
+    import pkgutil
+
+    from custom_components.glance_glow.core.catalogue import discover_kinds
+
+    first = discover_kinds()
+
+    def no_disk(*args, **kwargs):
+        raise AssertionError("listed the blocks folder again")
+
+    monkeypatch.setattr(pkgutil, "iter_modules", no_disk)
+    again = discover_kinds()
+    assert again == first and again is not first  # a fresh list each time

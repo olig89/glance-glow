@@ -33,7 +33,11 @@ PLATFORMS = ["button", "select", "sensor"]  # Platform values, without importing
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    from .core.catalogue import discover_kinds
     from .websocket import async_register_websocket
+
+    # Finding the block kinds lists a folder and imports modules: done once, off the event loop.
+    await hass.async_add_executor_job(discover_kinds)
 
     async_register_websocket(hass)
     from .services import async_register_services
