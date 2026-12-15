@@ -22,12 +22,13 @@ Hooks per stage (a kind implements those of its ``stages``):
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, tzinfo
 from enum import StrEnum
 from typing import Any, ClassVar
 
+from ..arbitration import Decision, first_live_claim_wins
 from ..clock import local_datetime
 from ..model import (
     UNKNOWN,
@@ -250,6 +251,11 @@ class BlockKind:
         """Outputs: what their targets offer for the look editor, e.g. ``{"effects": [...]}``.
         ``states`` holds the targets' current attributes, passed in by the HA layer."""
         return {}
+
+    @classmethod
+    def arbitrate(cls, claims: Iterable[Claim]) -> Decision:
+        """Outputs: decide each target among every alert's claims of this ``output_kind``."""
+        return first_live_claim_wins(claims)
 
     def claim(self, ctx: EvalContext, target: str, looks: LookSet | None,
               flash_token: str | None = None) -> Claim:
