@@ -68,6 +68,7 @@ class FakeRoomRoutines:
         self.commands: list[str] = []  # sources whose hold changed (lights sent to)
         self.flashes: list[str] = []
         self.ticks = 0  # stands in for "since"
+        self.attempts = 0  # every inform_start / inform_end call, even refused or failed
         hass.services.async_register(DOMAIN, "inform_start", self._inform_start,
                                      schema=INFORM_START_SCHEMA,
                                      supports_response=SupportsResponse.OPTIONAL)
@@ -138,6 +139,7 @@ class FakeRoomRoutines:
         return out
 
     async def _inform_start(self, call: ServiceCall) -> ServiceResponse:
+        self.attempts += 1
         self._check_set_up()
         self.calls.append(("inform_start", dict(call.data)))
         lights = {light: dict(HOLD_LOOK_SCHEMA(look or {}))
@@ -174,6 +176,7 @@ class FakeRoomRoutines:
         return {"rooms": taken} if call.return_response else None
 
     async def _inform_end(self, call: ServiceCall) -> None:
+        self.attempts += 1
         self._check_set_up()
         self.calls.append(("inform_end", dict(call.data)))
         if self.holds.pop(call.data["source"], None) is not None:
