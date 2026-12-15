@@ -28,6 +28,10 @@ does something about it.
   strip (one ESPHome light per LED) or a spare bulb. When two alerts want one light, the first in
   the list wins; a light no live alert wants is turned off; a light that comes back after a power
   cut gets its look again.
+- **Room lights, through Room Routines:** an alert can also show on lights a
+  [Room Routines](https://github.com/olig89/room-routines) room controls (a shelf strip, a hallway
+  light). Room Routines holds them like its own Informs and hands them back when the alert ends
+  (see [Room Routines](#room-routines)).
 - **Night:** a quiet window (a time range or any condition) dims every look; it can hide some
   states until morning.
 - **Presses:** a physical button (an event entity), the alert's Acknowledge button entity and the
@@ -55,7 +59,7 @@ draws every block's settings from the block itself.
 | Input | proposes a state; the most urgent proposal wins (equal ones: the first in the list) | Entity state, Latch, Calendar |
 | Modifier | hides, holds or changes what the inputs propose | Only when, Acknowledge, Snooze, Timeout, Night |
 | Reaction | a press in a state does something; the first reaction that handles it wins | Acknowledge, Snooze, Run an action |
-| Output | shows the final state somewhere | Light |
+| Output | shows the final state somewhere | Light, Room Routines light |
 
 The catalogue:
 
@@ -75,6 +79,8 @@ The catalogue:
 - **Run an action:** a press in a state runs Home Assistant actions (a script, a button press).
 - **Light:** shows the alert on lights Glance Glow owns; each light's resting level and attention
   are house settings (see below).
+- **Room Routines light:** shows the alert on room lights through Room Routines (0.18.0 or later);
+  see [Room Routines](#room-routines).
 
 ### If this, and this, then that
 
@@ -90,6 +96,8 @@ A new alert starts blank or from a ready-made stack you then edit:
 
 - **Appliance finished:** Latch, Acknowledge and a Light: *needs you* (a green pulse) when a
   programme finishes, until the door opens or the machine is switched off.
+- **Appliance finished on a room light:** the same, shown on a room's light through Room
+  Routines.
 - **Appliance status:** three Entity state blocks for scheduled, running and finished, and a Light.
 - **Calendar day:** Calendar, Acknowledge and a Light: *heads up* from the evening before, one
   colour per kind of collection; clears mid-morning or when acknowledged.
@@ -180,9 +188,48 @@ pressing. Only admins can see and change alerts on the page; other users see the
 
 ## Room Routines
 
-Lights that a [Room Routines](https://github.com/olig89/room-routines) room controls are refused
-until the link between the two exists: Glance Glow never writes to them, and a repair issue names
-them. Use lights that belong to no room (an indicator strip) for now.
+Glance Glow never writes to a light that a [Room Routines](https://github.com/olig89/room-routines)
+room controls: no light ever has two writers. To show an alert on room lights, use the **Room
+Routines light** block (needs **Room Routines 0.18.0 or later**). Glance Glow asks; Room Routines
+holds the lights like one of its own *Inform* lights:
+
+- **In any room mode** (off and log only included), on top of everything else in the room: a
+  routine, motion or a blend never overwrites them.
+- **Handed back when the alert shows nothing** (off, acknowledged, snoozed, hidden by Night, log
+  only, deleted): the light goes back to what the room is doing, or to how it was. Glance Glow
+  never switches a room light off.
+- **One hold per alert**, shown on Room Routines' page, Timeline and logbook under the alert's
+  name. Among Glance Glow's alerts the first in the list wins a light (as for the Light block);
+  among Room Routines' own Informs and other integrations, Room Routines decides (its own Informs
+  first, unless a room ranks holds higher). A Test takes the alert's lights for ten seconds, then
+  they go back to whatever showed before.
+- **Brightness** follows the light's resting level (House, Lights) and Night, as on any light.
+
+Limits:
+
+- **One look per light:** a hold has one look per light, so an alert showing two looks (two
+  calendar kinds on one day) shows the first; alternating looks are a Light-block feature.
+- **Attention:** *flash* is Room Routines' single flash when the hold starts or changes (not the
+  Light block's flash and back); *brighten* shows the bright look, then the resting look. Neither
+  plays after a restart.
+- **Effects:** sent only when every light of the alert's hold offers the effect.
+- **No press feedback** on room lights: only Room Routines writes them.
+
+Checks, so nothing is written twice:
+
+- **Saving** refuses a Light block with a room's light (power circuits included), and a Room
+  Routines light block with a light no room can hold. The block's light picker offers only the
+  lights Room Routines can hold; without Room Routines 0.18.0 it offers none and says so.
+- **At run time** a Light block never sends to a room's light (a light added to a room after
+  saving), with a repair issue; a Room Routines light block leaves out a light Room Routines can't
+  hold, with a repair issue per alert.
+- **Without Room Routines 0.18.0** (missing, older, or not loaded) the block sends nothing, the
+  alert's state doesn't change, and a repair issue per alert says what's needed. It shows again
+  once Room Routines is back.
+
+Holds survive restarts of either integration. Removing or disabling Glance Glow ends all its holds;
+if Room Routines isn't running then, end them on Room Routines' page (each room's card has an
+**End** button for holds).
 
 ## Good to know
 
@@ -202,6 +249,7 @@ them. Use lights that belong to no room (an indicator strip) for now.
 - Home Assistant 2026.9 or later.
 - The logbook and recorder for the page's history.
 - Lights Home Assistant can colour.
+- For room lights: [Room Routines](https://github.com/olig89/room-routines) 0.18.0 or later.
 
 ## Design
 
