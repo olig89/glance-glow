@@ -600,9 +600,13 @@ async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
 # ---- history -----------------------------------------------------------------------------------
 
 
-def _alert_entities(hass: HomeAssistant, alert_id: str) -> tuple[str | None, list[str]]:
+def _alert_entities(hass: HomeAssistant, entry: ConfigEntry,
+                    alert_id: str) -> tuple[str | None, list[str]]:
     """The alert's device (one per alert) and its entities."""
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, alert_id)})
+    runtime = _runtime(entry)
+    device = runtime.device_for(alert_id) if runtime is not None else next(
+        (d for d in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+         if (DOMAIN, alert_id) in d.identifiers), None)
     if device is None:
         return None, []
     entities = er.async_entries_for_device(er.async_get(hass), device.id)
@@ -673,7 +677,7 @@ async def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnec
     recorder = get_instance(hass)
     entries = await recorder.async_add_executor_job(
         _alert_log_events, hass, msg["alert_id"], start, end)
-    device_id, entity_ids = _alert_entities(hass, msg["alert_id"])
+    device_id, entity_ids = _alert_entities(hass, entry, msg["alert_id"])
     if device_id is not None:
         processor = EventProcessor(
             hass, async_determine_event_types(hass, entity_ids, [device_id]),

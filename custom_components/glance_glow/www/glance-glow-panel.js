@@ -1,6 +1,870 @@
 // Glance Glow sidebar page. Plain web component: no build step, no dependencies.
-// Stub until GG-11: holds the page version only.
+//
+// Live data comes from one websocket subscription (glance_glow/subscribe): everyone gets the
+// shelf (each alert's name, state and colours); admins also get every alert's settings and the
+// house. Changes go through glance_glow/save_alert, remove_alert, reorder, save_house and
+// set_mode; the websocket refuses them to non-admins.
+//
+// Block settings are drawn with Home Assistant's own ha-form from each block kind's schema
+// (glance_glow/catalogue), so a new block needs no code here. The only custom pieces are the
+// look editor (with Test), the block stack and the error-path mapper (mapErrors), which puts a
+// row's error (blocks[2].kinds[1].pattern) on the field ha-form can show it on.
+//
+// The pure helpers at the bottom are exported for tests (tests/page/); the element is defined
+// only where there is a browser.
 
 // Must match manifest.json and const.py VERSION (a test checks). Compared with the running
 // integration so a tab still holding old page code after an update says so.
 const PANEL_VERSION = "0.0.1";
+
+const STATES = ["off", "scheduled", "running", "heads_up", "needs_you"];
+const STATE_LABEL = { off: "Off", scheduled: "Scheduled", running: "Running", heads_up: "Heads up", needs_you: "Needs you" };
+const MODE_LABEL = { off: "Off", log_only: "Log only", live: "Live" };
+const MODE_HELP = {
+  off: "Does nothing.",
+  log_only: "Works out its state and writes it in the logbook, but touches no light and runs no action. New alerts start here.",
+  live: "Shows on its lights and runs its actions.",
+};
+const HOLD_LABEL = { snooze: "Snoozed", night: "Night" };
+const ERRORS = {
+  not_set_up: "Glance Glow isn't set up. Add it under Settings → Devices & services.",
+  unknown_alert: "That alert no longer exists. The page has been refreshed.",
+  invalid_order: "The list of alerts changed meanwhile. Try again.",
+  unreadable: "The stored settings can't be read, so nothing is saved over them.",
+  not_available: "Not available in this version yet.",
+  unauthorized: "Only an administrator can change this.",
+};
+const EDITOR_HELP =
+  "The editor couldn't load. Open Settings → Automations & scenes once, then come back to this page.";
+
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+function loadPref(key, fallback) {
+  try {
+    const v = localStorage.getItem("glance-glow:" + key);
+    return v === null ? fallback : JSON.parse(v);
+  } catch (e) {
+    return fallback;
+  }
+}
+function savePref(key, value) {
+  try {
+    localStorage.setItem("glance-glow:" + key, JSON.stringify(value));
+  } catch (e) {
+    /* private window or storage blocked: the view just won't be remembered */
+  }
+}
+
+const hhmm = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "");
+function when(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  const today = d.toDateString() === new Date().toDateString();
+  return today ? hhmm(iso) : `${d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })} ${hhmm(iso)}`;
+}
+
+// ---- ha-form ------------------------------------------------------------------------------------
+
+// ha-form isn't in the app's start-up bundle (docs/spike-ha-form.md): load the config panel's
+// automation editor, which defines ha-form, every selector and the condition and action editors.
+let haFormLoading = null;
+function loadHaForm() {
+  if (haFormLoading) return haFormLoading;
+  haFormLoading = (async () => {
+    if (customElements.get("ha-form")) return true;
+    try {
+      await customElements.whenDefined("partial-panel-resolver");
+      const routes = document.createElement("partial-panel-resolver")._getRoutes({
+        tmp: { url_path: "tmp", component_name: "config" },
+      });
+      await routes.routes.tmp.load();
+      await customElements.whenDefined("ha-panel-config");
+      await document.createElement("ha-panel-config").routerOptions.routes.automation.load();
+    } catch (err) {
+      /* fall through to the card helpers */
+    }
+    if (!customElements.get("ha-form") && window.loadCardHelpers) {
+      try {
+        const helpers = await window.loadCardHelpers();
+        const card = await helpers.createCardElement({ type: "entities", entities: [] });
+        await card.constructor.getConfigElement();
+      } catch (err) {
+        /* reported below */
+      }
+    }
+    await Promise.race([customElements.whenDefined("ha-form"), new Promise((r) => setTimeout(r, 8000))]);
+    return !!customElements.get("ha-form");
+  })();
+  return haFormLoading;
+}
+
+// ---- the page -----------------------------------------------------------------------------------
+
+const Base = globalThis.HTMLElement ?? class {};
+
+class GlanceGlowPanel extends Base {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._tab = loadPref("tab", "shelf");
+    this._data = null; // the snapshot
+    this._error = null; // the subscription failed
+    this._catalogue = null; // block kinds (admins)
+    this._formsReady = null; // null: not tried; true / false: ha-form loaded or not
+    this._open = null; // alert id whose detail is open
+    this._history = {}; // alert id -> {loading, entries, error}
+    this._houseDraft = null; // {house_blocks, default_snooze_minutes, errors}
+    this._dragging = null; // alert id being dragged on the shelf
+    this._notice = null; // {text, bad}
+    this._busy = false;
+    this._forms = []; // mounted ha-form elements
+  }
+
+  set hass(hass) {
+    const first = !this._hass;
+    this._hass = hass;
+    for (const f of this._forms) f.hass = hass;
+    const mb = this.shadowRoot.querySelector("ha-menu-button");
+    if (mb) mb.hass = hass;
+    if (first) {
+      this._subscribe();
+      this._render();
+    }
+  }
+
+  set narrow(v) {
+    this._narrow = v;
+    for (const f of this._forms) f.narrow = v;
+    const mb = this.shadowRoot.querySelector("ha-menu-button");
+    if (mb) mb.narrow = v;
+  }
+
+  connectedCallback() {
+    if (this._hass && !this._unsub) this._subscribe();
+  }
+
+  disconnectedCallback() {
+    if (this._unsub) {
+      this._unsub.then((u) => u()).catch(() => {});
+      this._unsub = null;
+    }
+  }
+
+  get _admin() {
+    return !!this._hass?.user?.is_admin;
+  }
+
+  _subscribe() {
+    if (this._unsub) return;
+    this._unsub = this._hass.connection
+      .subscribeMessage(
+        (data) => {
+          this._data = data;
+          this._error = null;
+          if (data.admin) this._loadCatalogue();
+          if (!this._editing()) this._render();
+        },
+        { type: "glance_glow/subscribe" }
+      )
+      .catch((err) => {
+        this._error = err.message || String(err);
+        this._unsub = null;
+        this._render();
+      });
+  }
+
+  async _loadCatalogue() {
+    if (this._catalogue || this._catalogueLoading) return;
+    this._catalogueLoading = true;
+    try {
+      this._catalogue = await this._hass.callWS({ type: "glance_glow/catalogue" });
+    } catch (err) {
+      this._notice = { text: `Couldn't load the block catalogue: ${err.message || err}`, bad: true };
+    }
+    this._formsReady = await loadHaForm();
+    this._catalogueLoading = false;
+    if (!this._editing()) this._render();
+  }
+
+  _editing() {
+    return !!(this._houseDraft || this._dragging);
+  }
+
+  _kind(name) {
+    return this._catalogue?.kinds.find((k) => k.kind === name) || null;
+  }
+
+  async _call(msg, done) {
+    if (this._busy) return null;
+    this._busy = true;
+    try {
+      const result = await this._hass.callWS(msg);
+      if (done) this._notice = { text: done };
+      return result;
+    } catch (err) {
+      this._notice = { text: ERRORS[err.code] || err.message || String(err), bad: true };
+      return null;
+    } finally {
+      this._busy = false;
+    }
+  }
+
+  // ---- rendering ----
+
+  _render() {
+    if (!this._hass) return;
+    const d = this._data;
+    const admin = this._admin;
+    if (this._tab === "house" && !admin) this._tab = "shelf";
+    this.shadowRoot.innerHTML = `
+      <style>${STYLES}</style>
+      <div class="toolbar">
+        <ha-menu-button></ha-menu-button>
+        <div class="title">Glance Glow</div>
+      </div>
+      ${admin ? `<div class="tabs">
+        <button class="tab ${this._tab === "shelf" ? "on" : ""}" data-tab="shelf">Alerts</button>
+        <button class="tab ${this._tab === "house" ? "on" : ""}" data-tab="house">House</button>
+      </div>` : ""}
+      <div class="content">
+        ${d && d.version && d.version !== PANEL_VERSION ? `<div class="card warn">Glance Glow was updated to ${esc(d.version)}, but this page is still the old version (${PANEL_VERSION}). <button class="btn small" data-action="reload">Reload the page</button></div>` : ""}
+        ${this._error ? `<div class="card warn">Couldn't load Glance Glow: ${esc(this._error)}</div>` : ""}
+        ${!d && !this._error ? `<div class="card">Loading…</div>` : ""}
+        ${d && !d.set_up ? `<div class="card">${esc(ERRORS.not_set_up)}</div>` : ""}
+        ${d?.error ? `<div class="card warn">${esc(d.error)}</div>` : ""}
+        ${this._notice ? `<div class="card notice ${this._notice.bad ? "warn" : ""}" role="status">${esc(this._notice.text)} <button class="iconbtn" data-action="dismiss" aria-label="Dismiss"><ha-icon icon="mdi:close"></ha-icon></button></div>` : ""}
+        ${d?.set_up ? this._body(d) : ""}
+      </div>`;
+    const mb = this.shadowRoot.querySelector("ha-menu-button");
+    if (mb) {
+      mb.hass = this._hass;
+      mb.narrow = this._narrow;
+    }
+    this._mountForms();
+    this._bind();
+  }
+
+  _body(d) {
+    if (this._tab === "house") return this._house(d);
+    const alert = this._open && d.alerts.find((a) => a.id === this._open);
+    if (alert) return this._detail(d, alert);
+    this._open = null;
+    return this._shelf(d);
+  }
+
+  // ---- the shelf ----
+
+  _lamp(a, big = false) {
+    const looks = a.looks || [];
+    const rgb = (l) => `rgb(${l.color.map(Number).join(",")})`;
+    const cls = ["lamp"];
+    if (big) cls.push("big");
+    if (!a.state || a.state === "off" || !looks.length) cls.push("dark");
+    else if (!a.visible) cls.push("hidden");
+    if (a.visible && a.state === "needs_you") cls.push("pulse");
+    if (looks.length > 1) cls.push("alternate");
+    const style = looks.length
+      ? `--c1:${rgb(looks[0])};--c2:${rgb(looks[1] || looks[0])};--glow:${0.35 + (0.65 * (looks[0].brightness ?? 100)) / 100};--period:${(a.period || 3) * looks.length}s`
+      : "";
+    const label = a.state ? STATE_LABEL[a.state] || a.state : "Not running";
+    return `<span class="${cls.join(" ")}" style="${style}" role="img" aria-label="${esc(label)}"></span>`;
+  }
+
+  _stateLine(a, d) {
+    if (!d.running) return `<span class="muted">Not running yet</span>`;
+    const bits = [`<b>${esc(STATE_LABEL[a.state] || a.state || "—")}</b>`];
+    if (a.since && a.state !== "off") bits.push(`since ${esc(when(a.since))}`);
+    for (const h of a.holds || []) {
+      bits.push(`${esc(HOLD_LABEL[h.kind] || h.kind)}${h.until ? ` until ${esc(when(h.until))}` : ""}`);
+    }
+    return bits.join(" · ");
+  }
+
+  _modePill(a) {
+    if (!a.mode) return "";
+    return `<span class="pill mode-${esc(a.mode)}" title="${esc(MODE_HELP[a.mode] || "")}">${esc(MODE_LABEL[a.mode] || a.mode)}</span>`;
+  }
+
+  _shelf(d) {
+    const admin = this._admin;
+    if (!d.alerts.length) {
+      return `<div class="card empty">No alerts yet.${admin ? " Alerts are made of blocks: an input that makes the alert true, the lights it shows on, and what a press does." : ""}</div>`;
+    }
+    const n = d.alerts.length;
+    return `
+      ${!d.running ? `<div class="card notice">The alerts below are saved but not running: this version can't run them yet.</div>` : ""}
+      <div class="shelf" role="list">
+        ${d.alerts
+          .map(
+            (a, i) => `
+          <div class="alert card ${this._dragging === a.id ? "dragging" : ""}" role="listitem" data-alert="${esc(a.id)}" ${admin ? `draggable="true"` : ""}>
+            ${admin && n > 1 ? `<span class="handle" title="Drag to reorder" aria-hidden="true"><ha-icon icon="mdi:drag-vertical"></ha-icon></span>` : ""}
+            <button class="open" data-open="${esc(a.id)}" aria-label="${esc(a.name)}: details">
+              ${this._lamp(a)}
+              <span class="grow">
+                <span class="name">${esc(a.name)}</span>
+                <span class="state">${this._stateLine(a, d)}</span>
+                ${a.reason ? `<span class="meta reason">${esc(a.reason)}</span>` : ""}
+              </span>
+            </button>
+            ${this._modePill(a)}
+            ${admin && n > 1 ? `<span class="moves">
+              <button class="iconbtn" data-move="${i}" data-dir="-1" ${i === 0 ? "disabled" : ""} aria-label="Move ${esc(a.name)} up"><ha-icon icon="mdi:chevron-up"></ha-icon></button>
+              <button class="iconbtn" data-move="${i}" data-dir="1" ${i === n - 1 ? "disabled" : ""} aria-label="Move ${esc(a.name)} down"><ha-icon icon="mdi:chevron-down"></ha-icon></button>
+            </span>` : ""}
+          </div>`
+          )
+          .join("")}
+      </div>
+      ${admin && n > 1 ? `<p class="explain">When two alerts share a light, the one higher in this list shows.</p>` : ""}`;
+  }
+
+  // ---- one alert ----
+
+  _detail(d, a) {
+    const admin = this._admin;
+    const h = this._history[a.id];
+    return `
+      <button class="btn text back" data-action="back"><ha-icon icon="mdi:arrow-left"></ha-icon> All alerts</button>
+      <div class="card detail">
+        <div class="detailhead">
+          ${this._lamp(a, true)}
+          <div class="grow">
+            <div class="name big">${esc(a.name)}</div>
+            <div class="state">${this._stateLine(a, d)}</div>
+            ${a.reason ? `<div class="meta reason">${esc(a.reason)}</div>` : ""}
+          </div>
+        </div>
+        ${this._modeRow(d, a)}
+        ${admin ? this._blockProblems(a) : ""}
+      </div>
+      ${admin ? `<h2>History</h2>
+      <div class="card history">
+        ${!h || h.loading ? `<div class="muted">Loading…</div>` : ""}
+        ${h?.error ? `<div class="muted">${esc(h.error)}</div>` : ""}
+        ${h?.entries && !h.entries.length ? `<div class="muted">Nothing in the last 24 hours.</div>` : ""}
+        ${(h?.entries || [])
+          .map((e) => `<div class="logrow"><span class="when">${esc(when(e.when))}</span> ${esc(e.message || e.state || "")}</div>`)
+          .join("")}
+      </div>` : ""}`;
+  }
+
+  _modeRow(d, a) {
+    if (!this._admin || !d.running) {
+      return a.mode ? `<div class="row"><span class="label">Mode</span> ${this._modePill(a)} <span class="meta">${esc(MODE_HELP[a.mode] || "")}</span></div>` : "";
+    }
+    return `<div class="row">
+        <span class="label" id="mode-label">Mode</span>
+        <span class="segmented" role="radiogroup" aria-labelledby="mode-label">
+          ${Object.keys(MODE_LABEL)
+            .map((m) => `<button role="radio" aria-checked="${a.mode === m}" class="seg ${a.mode === m ? "on" : ""}" data-mode="${m}" data-alert="${esc(a.id)}">${MODE_LABEL[m]}</button>`)
+            .join("")}
+        </span>
+      </div>
+      <div class="meta">${esc(MODE_HELP[a.mode] || "")}</div>`;
+  }
+
+  _blockProblems(a) {
+    const rows = [];
+    for (const b of a.config?.blocks || []) {
+      const status = a.blocks?.[b.id];
+      const title = this._kind(b.kind)?.title || b.kind;
+      if (status && !status.supported) rows.push(`${esc(b.kind)}: not supported by this version (kept, skipped)`);
+      for (const e of status?.errors || []) rows.push(`${esc(title)}: ${esc(e.path)} ${esc(e.message)}`);
+    }
+    return rows.length ? `<div class="problems"><ha-icon icon="mdi:alert-outline"></ha-icon><div>${rows.map((r) => `<div>${r}</div>`).join("")}</div></div>` : "";
+  }
+
+  async _openAlert(id) {
+    this._open = id;
+    this._render();
+    if (!this._admin) return;
+    this._history[id] = { loading: true };
+    try {
+      const result = await this._hass.callWS({ type: "glance_glow/history", alert_id: id });
+      this._history[id] = { entries: result.entries };
+    } catch (err) {
+      this._history[id] = { error: err.code === "not_available" ? "History needs the logbook." : err.message || String(err) };
+    }
+    if (this._open === id && !this._editing()) this._render();
+  }
+
+  // ---- the house ----
+
+  _house(d) {
+    const draft = this._houseDraft;
+    const house = draft || d.house || { house_blocks: [], default_snooze_minutes: 60 };
+    const houseKinds = (this._catalogue?.kinds || []).filter((k) => k.house);
+    const errors = mapErrors(draft?.errors || [], "house_blocks", (i) => this._kind(house.house_blocks[i]?.kind)?.schema);
+    const blocks = house.house_blocks
+      .map((b, i) => this._blockCard(b, i, d.house?.blocks?.[b.id], errors.rows[i], "house"))
+      .join("");
+    return `
+      <p class="explain">House blocks apply to every alert that has no block of the same kind: an alert's own block replaces the house's.</p>
+      ${this._formsWarning()}
+      <h2>Default snooze</h2>
+      <div class="card"><div data-form="snooze"></div></div>
+      <h2>House blocks</h2>
+      ${errors.base.length ? `<div class="card warn">${errors.base.map(esc).join("<br>")}</div>` : ""}
+      ${blocks || `<div class="card muted">No house blocks.</div>`}
+      ${houseKinds.length
+        ? `<div class="addrow">${houseKinds
+            .map((k) => `<button class="btn" data-add-house="${esc(k.kind)}"><ha-icon icon="mdi:plus"></ha-icon> ${esc(k.title)}</button>`)
+            .join("")}</div>`
+        : `<p class="meta">This version has no block that can be a house block yet.</p>`}
+      <div class="savebar">
+        <button class="btn primary" data-action="save-house" ${draft ? "" : "disabled"}>Save</button>
+        <button class="btn" data-action="cancel-house" ${draft ? "" : "disabled"}>Cancel</button>
+      </div>`;
+  }
+
+  _formsWarning() {
+    if (this._formsReady === false) return `<div class="card warn">${esc(EDITOR_HELP)}</div>`;
+    if (this._formsReady === null) return `<div class="card muted">Loading the editor…</div>`;
+    return "";
+  }
+
+  // One block: its title, description, ha-form and remove. ``where`` says whose list it is in.
+  _blockCard(b, i, status, rowErrors, where) {
+    const kind = this._kind(b.kind);
+    const unknown = !kind || (status && !status.supported);
+    return `
+      <div class="card block ${unknown ? "unknown" : ""}" data-block="${i}">
+        <div class="blockhead">
+          <div class="grow">
+            <div class="blocktitle">${esc(kind?.title || b.kind)}</div>
+            ${unknown ? `<div class="meta">Not supported by this version: kept as it is and skipped.</div>` : kind.description ? `<div class="meta">${esc(kind.description)}</div>` : ""}
+          </div>
+          <button class="iconbtn" data-remove="${where}:${i}" aria-label="Remove ${esc(kind?.title || b.kind)}"><ha-icon icon="mdi:delete-outline"></ha-icon></button>
+        </div>
+        ${!unknown && kind.schema.length ? `<div data-form="${where}:${i}"></div>` : ""}
+        ${rowErrors && !kind?.schema.length && rowErrors.base ? `<div class="bad">${esc(rowErrors.base)}</div>` : ""}
+      </div>`;
+  }
+
+  _houseDraftStart() {
+    if (!this._houseDraft) {
+      // Enable Save and Cancel without drawing the page again (that would drop the field's focus).
+      this.shadowRoot.querySelectorAll('[data-action="save-house"], [data-action="cancel-house"]').forEach((b) => (b.disabled = false));
+      const h = this._data.house;
+      this._houseDraft = {
+        house_blocks: JSON.parse(JSON.stringify(h.house_blocks)),
+        default_snooze_minutes: h.default_snooze_minutes,
+        errors: [],
+      };
+    }
+    return this._houseDraft;
+  }
+
+  async _saveHouse() {
+    const draft = this._houseDraft;
+    const result = await this._call({
+      type: "glance_glow/save_house",
+      house_blocks: draft.house_blocks,
+      default_snooze_minutes: draft.default_snooze_minutes,
+    });
+    if (!result) return this._render();
+    if (!result.ok) {
+      draft.errors = result.errors;
+      this._notice = { text: "Not saved: see the marked fields.", bad: true };
+      return this._render();
+    }
+    this._houseDraft = null;
+    this._notice = { text: "House saved." };
+    this._render();
+  }
+
+  // ---- forms ----
+
+  // ha-form elements are made after each render and put into their placeholders. Their values
+  // live in the drafts; a change updates the draft and the form, never the whole page.
+  _mountForms() {
+    this._forms = [];
+    if (!this._formsReady) return;
+    for (const holder of this.shadowRoot.querySelectorAll("[data-form]")) {
+      const spec = this._formSpec(holder.dataset.form);
+      if (!spec) continue;
+      const form = document.createElement("ha-form");
+      form.hass = this._hass;
+      form.narrow = !!this._narrow;
+      form.schema = spec.schema;
+      form.data = spec.data;
+      form.error = spec.error || {};
+      form.computeLabel = (s) => s.label || s.name;
+      form.computeHelper = (s) => s.description || "";
+      form.addEventListener("value-changed", (ev) => {
+        ev.stopPropagation();
+        const value = ev.detail.value;
+        const changed = spec.set(value);
+        form.data = value;
+        if (changed) this._render();
+      });
+      holder.replaceChildren(form);
+      this._forms.push(form);
+    }
+  }
+
+  // Returns {schema, data, error, set(value)} for a placeholder; set returns true to draw the page
+  // again (most changes don't: the form shows them already).
+  _formSpec(key) {
+    const [where, index] = key.split(":");
+    if (where === "snooze") {
+      const house = this._houseDraft || this._data.house;
+      return {
+        schema: [{ name: "default_snooze_minutes", label: "Snooze for", required: true, description: "How long a long press (or glance_glow.snooze) hides an alert, unless its Snooze block says otherwise.", selector: { number: { min: 1, max: 1440, step: 1, mode: "box", unit_of_measurement: "min" } } }],
+        data: { default_snooze_minutes: house.default_snooze_minutes },
+        error: fieldError(this._houseDraft?.errors, "default_snooze_minutes"),
+        set: (v) => {
+          this._houseDraftStart().default_snooze_minutes = v.default_snooze_minutes;
+        },
+      };
+    }
+    if (where === "house") {
+      const house = this._houseDraft || this._data.house;
+      const b = house.house_blocks[Number(index)];
+      const kind = this._kind(b?.kind);
+      if (!kind) return null;
+      const errors = mapErrors(this._houseDraft?.errors || [], "house_blocks", (i) => this._kind(house.house_blocks[i]?.kind)?.schema);
+      return {
+        schema: formSchema(kind.schema),
+        data: b.settings || {},
+        error: errors.rows[Number(index)] || {},
+        set: (v) => {
+          this._houseDraftStart().house_blocks[Number(index)].settings = v;
+        },
+      };
+    }
+    return null;
+  }
+
+  // ---- events ----
+
+  _bind() {
+    const root = this.shadowRoot;
+    root.querySelectorAll("[data-tab]").forEach((el) =>
+      el.addEventListener("click", () => {
+        this._tab = el.dataset.tab;
+        savePref("tab", this._tab);
+        this._open = null;
+        this._render();
+      })
+    );
+    root.querySelectorAll("[data-action]").forEach((el) =>
+      el.addEventListener("click", () => this._action(el.dataset.action, el))
+    );
+    root.querySelectorAll("[data-open]").forEach((el) =>
+      el.addEventListener("click", () => this._openAlert(el.dataset.open))
+    );
+    root.querySelectorAll("[data-mode]").forEach((el) =>
+      el.addEventListener("click", async () => {
+        const result = await this._call({ type: "glance_glow/set_mode", alert_id: el.dataset.alert, mode: el.dataset.mode });
+        if (!result) this._render();
+      })
+    );
+    root.querySelectorAll("[data-move]").forEach((el) =>
+      el.addEventListener("click", () => {
+        const i = Number(el.dataset.move);
+        const ids = this._data.alerts.map((a) => a.id);
+        const j = i + Number(el.dataset.dir);
+        if (j < 0 || j >= ids.length) return;
+        [ids[i], ids[j]] = [ids[j], ids[i]];
+        this._reorder(ids, ids[j]);
+      })
+    );
+    root.querySelectorAll("[data-remove]").forEach((el) =>
+      el.addEventListener("click", () => {
+        const [where, index] = el.dataset.remove.split(":");
+        if (where === "house") {
+          const draft = this._houseDraftStart();
+          draft.house_blocks.splice(Number(index), 1);
+          draft.errors = [];
+          this._render();
+        }
+      })
+    );
+    root.querySelectorAll("[data-add-house]").forEach((el) =>
+      el.addEventListener("click", () => {
+        const kind = this._kind(el.dataset.addHouse);
+        this._houseDraftStart().house_blocks.push({ kind: kind.kind, settings: defaultSettings(kind.schema) });
+        this._render();
+      })
+    );
+    this._bindDrag();
+  }
+
+  _bindDrag() {
+    const root = this.shadowRoot;
+    root.querySelectorAll(".alert[draggable]").forEach((el) => {
+      el.addEventListener("dragstart", (ev) => {
+        this._dragging = el.dataset.alert;
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", el.dataset.alert);
+        el.classList.add("dragging");
+      });
+      el.addEventListener("dragend", () => {
+        if (this._dragging) {
+          this._dragging = null;
+          this._render();
+        }
+      });
+      el.addEventListener("dragover", (ev) => {
+        if (!this._dragging) return;
+        ev.preventDefault();
+        el.classList.add("dropto");
+      });
+      el.addEventListener("dragleave", () => el.classList.remove("dropto"));
+      el.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        const from = this._dragging;
+        this._dragging = null;
+        const ids = this._data.alerts.map((a) => a.id).filter((id) => id !== from);
+        const to = ids.indexOf(el.dataset.alert);
+        if (!from || from === el.dataset.alert || to < 0) return this._render();
+        const after = ev.offsetY > el.offsetHeight / 2;
+        ids.splice(to + (after ? 1 : 0), 0, from);
+        this._reorder(ids, from);
+      });
+    });
+  }
+
+  async _reorder(ids, focusId) {
+    // Show the new order at once; the next snapshot confirms it (or the error puts it back).
+    const before = this._data.alerts;
+    this._data = { ...this._data, alerts: ids.map((id) => before.find((a) => a.id === id)) };
+    this._render();
+    const result = await this._call({ type: "glance_glow/reorder", order: ids });
+    if (!result) {
+      this._data = { ...this._data, alerts: before };
+      this._render();
+    }
+    this.shadowRoot.querySelector(`.alert[data-alert="${CSS.escape(focusId)}"] .open`)?.focus();
+  }
+
+  _action(action) {
+    switch (action) {
+      case "reload":
+        return location.reload();
+      case "dismiss":
+        this._notice = null;
+        return this._render();
+      case "back":
+        this._open = null;
+        return this._render();
+      case "save-house":
+        return this._saveHouse();
+      case "cancel-house":
+        this._houseDraft = null;
+        this._notice = null;
+        return this._render();
+    }
+    return undefined;
+  }
+}
+
+// ---- pure helpers (exported for tests/page) -------------------------------------------------
+
+// "blocks[2].kinds[1].pattern" -> ["blocks", 2, "kinds", 1, "pattern"]
+export function parsePath(path) {
+  const out = [];
+  for (const part of String(path || "").split(".")) {
+    if (!part) continue;
+    const m = /^([^[\]]*)((?:\[\d+\])*)$/.exec(part);
+    if (!m) {
+      out.push(part);
+      continue;
+    }
+    if (m[1]) out.push(m[1]);
+    for (const idx of m[2].matchAll(/\[(\d+)\]/g)) out.push(Number(idx[1]));
+  }
+  return out;
+}
+
+const lower = (s) => (s ? s.charAt(0).toLowerCase() + s.slice(1) : s);
+
+// What a path below a field means to a person: kinds[1].pattern under a list of objects whose
+// "pattern" is labelled "Title pattern" -> "row 2, title pattern".
+function describeRest(item, rest) {
+  const bits = [];
+  let fields = item?.selector?.object?.fields || null;
+  for (const part of rest) {
+    if (typeof part === "number") bits.push(`row ${part + 1}`);
+    else {
+      const sub = fields?.[part];
+      bits.push(lower(sub?.label || part));
+      fields = sub?.selector?.object?.fields || null;
+    }
+  }
+  return bits.join(", ");
+}
+
+// The error-path mapper. ha-form shows an error only under a top-level field name (or "base"),
+// so every error with a deeper path is shortened onto its top-level field, with the rest said in
+// words. ``list`` is the name of the block list in the paths ("blocks" or "house_blocks");
+// ``schemaOf(i)`` gives block i's ha-form schema (for labels). Returns
+//   rows:   {blockIndex: {field: message, base: message}}  (one ha-form error object per block)
+//   fields: {path: message}                                 (paths outside the list: name, looks.needs_you…)
+//   base:   [message]                                       (errors with no path)
+export function mapErrors(errors, list, schemaOf = () => null) {
+  const rows = {};
+  const fields = {};
+  const base = [];
+  const add = (obj, key, msg) => {
+    obj[key] = obj[key] ? `${obj[key]}; ${msg}` : msg;
+  };
+  for (const e of errors || []) {
+    const parts = parsePath(e.path);
+    if (!parts.length) {
+      base.push(e.message);
+      continue;
+    }
+    if (parts[0] === list && typeof parts[1] === "number") {
+      const row = (rows[parts[1]] = rows[parts[1]] || {});
+      const [field, ...rest] = parts.slice(2);
+      if (field === undefined || typeof field === "number") {
+        add(row, "base", e.message);
+        continue;
+      }
+      const item = (schemaOf(parts[1]) || []).find((s) => s.name === field);
+      if (!item) {
+        add(row, "base", `${field}: ${e.message}`);
+        continue;
+      }
+      add(row, field, rest.length ? `${describeRest(item, rest)}: ${e.message}` : e.message);
+      continue;
+    }
+    add(fields, e.path, e.message);
+  }
+  return { rows, fields, base };
+}
+
+// {field: message} for ha-form from a flat error list, for one top-level field.
+function fieldError(errors, name) {
+  const found = (errors || []).filter((e) => e.path === name);
+  return found.length ? { [name]: found.map((e) => e.message).join("; ") } : {};
+}
+
+// A block kind's ha-form schema as the page draws it. Looks (a look field, and looks inside lists
+// of objects) get the effects the alert's outputs offer.
+export function formSchema(schema, effects = []) {
+  const patch = (selector) => {
+    const obj = selector?.object;
+    if (!obj?.fields) return selector;
+    const fields = {};
+    for (const [name, f] of Object.entries(obj.fields)) {
+      let sel = patch(f.selector);
+      if (name === "effect" && sel?.select && obj.fields.color?.selector?.color_rgb) {
+        const options = ["none", ...effects.filter((e) => e !== "none")];
+        sel = { select: { ...sel.select, options: options.map((o) => ({ value: o, label: o === "none" ? "None" : o })) } };
+      }
+      fields[name] = { ...f, selector: sel };
+    }
+    return { object: { ...obj, fields } };
+  };
+  return (schema || []).map((item) => ({ ...item, selector: patch(item.selector) }));
+}
+
+// Settings for a new block: each field's default.
+export function defaultSettings(schema) {
+  const out = {};
+  for (const item of schema || []) {
+    if (item.default !== undefined) out[item.name] = JSON.parse(JSON.stringify(item.default));
+  }
+  return out;
+}
+
+export { GlanceGlowPanel, PANEL_VERSION, STATES };
+
+const STYLES = `
+  :host { display:block; background: var(--primary-background-color); min-height:100vh; color: var(--primary-text-color); font-family: var(--ha-font-family-body, Roboto, sans-serif); }
+  .toolbar { display:flex; align-items:center; gap:12px; height:56px; padding:0 8px; background: var(--app-header-background-color, var(--primary-color)); color: var(--app-header-text-color, #fff); }
+  .toolbar .title { font-size:20px; flex:1; }
+  .tabs { display:flex; gap:4px; padding:8px 16px 0; border-bottom:1px solid var(--divider-color); background: var(--card-background-color); }
+  .tab { font:inherit; font-size:14px; background:none; border:none; border-bottom:2px solid transparent; padding:8px 12px; cursor:pointer; color: var(--secondary-text-color); }
+  .tab.on { color: var(--primary-color); border-bottom-color: var(--primary-color); }
+  .content { padding:16px; max-width:900px; margin:0 auto; }
+  h2 { font-size:16px; font-weight:500; margin:20px 0 8px; }
+  .card { background: var(--card-background-color); border-radius: var(--ha-card-border-radius, 12px); box-shadow: var(--ha-card-box-shadow, none); border:1px solid var(--divider-color); padding:16px; margin-bottom:12px; }
+  .card.warn { border-color: var(--error-color, #db4437); }
+  .card.notice { border-color: var(--primary-color); display:flex; align-items:center; gap:8px; justify-content:space-between; }
+  .card.empty { color: var(--secondary-text-color); line-height:1.5; }
+  .meta { color: var(--secondary-text-color); font-size:13px; margin-top:2px; display:block; }
+  .meta.reason { font-style:italic; }
+  .muted { color: var(--secondary-text-color); }
+  .bad { color: var(--error-color, #db4437); font-size:13px; }
+  .explain { color: var(--secondary-text-color); font-size:13px; line-height:1.45; }
+  .grow { flex:1; min-width:0; display:block; }
+  .btn { font:inherit; font-size:14px; display:inline-flex; align-items:center; gap:6px; border-radius:18px; padding:6px 14px; min-height:36px; cursor:pointer; border:1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
+  .btn.primary { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .btn.text { border:none; background:none; color: var(--primary-color); padding-left:0; }
+  .btn.small { min-height:28px; padding:2px 10px; font-size:13px; }
+  .btn:disabled { opacity:.5; cursor:default; }
+  .btn ha-icon { --mdc-icon-size:18px; }
+  .iconbtn { display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; padding:0; border:none; border-radius:50%; background:none; color: var(--secondary-text-color); cursor:pointer; flex:none; }
+  .iconbtn:hover:not(:disabled), .iconbtn:focus-visible { background: color-mix(in srgb, var(--primary-color) 15%, transparent); color: var(--primary-color); outline:none; }
+  .iconbtn:disabled { opacity:.3; cursor:default; }
+  .iconbtn ha-icon { --mdc-icon-size:20px; }
+  .pill { font-size:12px; border-radius:12px; padding:3px 9px; border:1px solid var(--divider-color); background: var(--secondary-background-color); white-space:nowrap; flex:none; }
+  .pill.mode-live { background: color-mix(in srgb, var(--success-color, #43a047) 20%, var(--card-background-color)); border-color: var(--success-color, #43a047); }
+  .pill.mode-log_only { background: color-mix(in srgb, var(--info-color, #039be5) 18%, var(--card-background-color)); border-color: var(--info-color, #039be5); }
+  .pill.mode-off { opacity:.7; }
+
+  /* the shelf */
+  .shelf { display:grid; gap:10px; }
+  .alert { display:flex; align-items:center; gap:8px; margin:0; padding:10px 8px 10px 10px; }
+  .alert.dragging { opacity:.5; }
+  .alert.dropto { outline:2px dashed var(--primary-color); outline-offset:2px; }
+  .alert .open { display:flex; align-items:center; gap:14px; flex:1; min-width:0; text-align:left; font:inherit; color:inherit; background:none; border:none; padding:4px; cursor:pointer; border-radius:8px; }
+  .alert .open:focus-visible { outline:2px solid var(--primary-color); }
+  .alert .name { display:block; font-size:16px; font-weight:500; }
+  .alert .state { display:block; font-size:14px; margin-top:2px; }
+  .handle { cursor:grab; color: var(--secondary-text-color); display:flex; }
+  .moves { display:flex; flex-direction:column; }
+  .moves .iconbtn { height:28px; }
+
+  /* a lamp: the alert's colour as its light shows it */
+  .lamp { flex:none; width:28px; height:28px; border-radius:50%; background: var(--c1); opacity: var(--glow, 1); box-shadow: 0 0 10px 2px var(--c1); display:inline-block; }
+  .lamp.big { width:44px; height:44px; }
+  .lamp.dark { background: transparent; box-shadow:none; border:2px solid var(--divider-color); opacity:1; }
+  .lamp.hidden { background: transparent; box-shadow:none; border:3px solid var(--c1); opacity:.6; }
+  .lamp.alternate { animation: gg-alternate var(--period, 6s) steps(1) infinite; }
+  .lamp.pulse { animation: gg-pulse 2s ease-in-out infinite; }
+  .lamp.pulse.alternate { animation: gg-pulse 2s ease-in-out infinite, gg-alternate var(--period, 6s) steps(1) infinite; }
+  @keyframes gg-pulse { 0%, 100% { box-shadow: 0 0 4px 1px var(--c1); transform: scale(.92); } 50% { box-shadow: 0 0 16px 6px var(--c1); transform: scale(1); } }
+  @keyframes gg-alternate { 0% { background: var(--c1); } 50% { background: var(--c2); } }
+  @media (prefers-reduced-motion: reduce) { .lamp.pulse, .lamp.alternate, .lamp.pulse.alternate { animation:none; } }
+
+  /* one alert */
+  .back { margin-bottom:8px; }
+  .detailhead { display:flex; align-items:center; gap:16px; margin-bottom:12px; }
+  .name.big { font-size:22px; font-weight:500; }
+  .row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:10px; }
+  .row .label { color: var(--secondary-text-color); font-size:13px; min-width:3.5em; }
+  .segmented { display:inline-flex; border:1px solid var(--divider-color); border-radius:18px; overflow:hidden; }
+  .seg { font:inherit; font-size:14px; border:none; background:none; padding:6px 14px; min-height:36px; cursor:pointer; color: var(--primary-text-color); }
+  .seg + .seg { border-left:1px solid var(--divider-color); }
+  .seg.on { background: color-mix(in srgb, var(--primary-color) 18%, transparent); color: var(--primary-color); font-weight:500; }
+  .problems { display:flex; gap:8px; margin-top:12px; color: var(--warning-color, #e08a00); font-size:13px; }
+  .problems ha-icon { --mdc-icon-size:18px; flex:none; }
+  .history .logrow { padding:6px 0; border-top:1px solid var(--divider-color); font-size:14px; }
+  .history .logrow:first-child { border-top:none; }
+  .history .when { color: var(--secondary-text-color); font-variant-numeric: tabular-nums; margin-right:6px; }
+
+  /* blocks */
+  .block { padding:12px 16px; }
+  .block.unknown { opacity:.6; border-style:dashed; }
+  .blockhead { display:flex; align-items:flex-start; gap:8px; margin-bottom:4px; }
+  .blocktitle { font-weight:500; }
+  .addrow { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; }
+  .savebar { position:sticky; bottom:0; display:flex; gap:8px; padding:12px 0; background: var(--primary-background-color); border-top:1px solid var(--divider-color); margin-top:16px; }
+
+  @media (max-width: 600px) {
+    .content { padding:12px 8px; }
+    .alert { padding:8px 4px 8px 6px; gap:4px; }
+    .alert .open { gap:10px; }
+  }
+`;
+
+if (globalThis.customElements && !customElements.get("glance-glow-panel")) {
+  customElements.define("glance-glow-panel", GlanceGlowPanel);
+}
