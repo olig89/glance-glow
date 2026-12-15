@@ -7,6 +7,7 @@ import logging
 from datetime import timedelta
 
 import pytest
+from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
@@ -313,3 +314,141 @@ async def test_log_only_sends_nothing(hass: HomeAssistant, hass_storage, fake) -
     stored(hass_storage, RuntimeState(alerts={"a": AlertRuntime(mode=Mode.LOG_ONLY)}))
     await setup_entry(hass, house(rr_alert("a", [ISLAND], [255, 0, 0])))
     assert fake.calls == [] and fake.holds == {}
+
+
+# --- GG-22b: reconcile, outages, removal ------------------------------------------------------
+
+
+async def test_an_orphaned_hold_is_ended(hass, fake, driver) -> None:
+    rr = driver.room_routines
+    await rr.async_start("glance_glow.gone", {SHELF: {"rgb_color": [1, 2, 3]}})  # a deleted alert
+    await rr.async_start("other.washer", {PENDANT: {"rgb_color": [1, 2, 3]}})
+    await rr.async_refresh()
+    lit = await driver.async_apply({ISLAND: claim(ISLAND, RED)}, (SHELF,), True)
+    assert held(fake).keys() == {"glance_glow.a", "other.washer"}
+    assert set(lit) == {ISLAND}  # the orphan's light is no longer lit
+    fake.calls.clear()
+    await driver.async_apply({ISLAND: claim(ISLAND, RED)}, lit, False)
+    assert [c for c, _ in fake.calls] == ["inform_start"]  # reconciled once, not every time
+
+
+async def test_a_restart_takes_over_kept_holds_without_a_flash(hass, fake, driver) -> None:
+    rr = driver.room_routines
+    # Before the restart a held the island and the shelf (and flashed).
+    await rr.async_start("glance_glow.a", {ISLAND: {"rgb_color": [255, 0, 0]},
+                                           SHELF: {"rgb_color": [255, 0, 0]}}, flash=True)
+    await rr.async_refresh()
+    fake.flashes.clear()
+    # Its config changed meanwhile: only the island now.
+    lit = await driver.async_apply({ISLAND: claim(ISLAND, RED, token="t1")}, (ISLAND, SHELF),
+                                   True)
+    assert held(fake) == {"glance_glow.a": {ISLAND: rr_look(RED)}}
+    assert fake.flashes == [] and set(lit) == {ISLAND}
+
+
+async def test_room_routines_reloaded_mid_run(hass, fake, driver) -> None:
+    lit = await driver.async_apply({ISLAND: claim(ISLAND, RED)}, (), False)
+    fake.unload()
+    await hass.async_block_till_done()
+    lit = await driver.async_apply({ISLAND: claim(ISLAND, GREEN), SHELF: claim(SHELF, GREEN)},
+                                   lit, False)
+    assert set(lit) == {ISLAND}  # nothing went through: as it was
+    assert held(fake) == {"glance_glow.a": {ISLAND: rr_look(RED)}}
+    fake.load()
+    await hass.async_block_till_done()
+    lit = await driver.async_apply({ISLAND: claim(ISLAND, GREEN), SHELF: claim(SHELF, GREEN)},
+                                   lit, False)
+    assert held(fake) == {"glance_glow.a": {ISLAND: rr_look(GREEN), SHELF: rr_look(GREEN)}}
+    assert set(lit) == {ISLAND, SHELF}
+
+
+async def test_room_routines_missing_then_loaded(hass: HomeAssistant) -> None:
+    rr = RoomRoutines(hass)
+    rr.async_listen()
+    d = RoomRoutinesDriver(hass)
+    d.attach(rr)
+    d.alert_name = lambda alert_id: "Washer"
+    issues = ir.async_get(hass)
+    lit = await d.async_apply({ISLAND: claim(ISLAND, RED)}, (), False)
+    issue = issues.async_get_issue(DOMAIN, "room_routines_needed_a")
+    assert issue is not None and issue.translation_placeholders == {"alert": "Washer"}
+    assert set(lit) == set()
+    fake = FakeRoomRoutines(hass, ROOMS)
+    await hass.async_block_till_done()
+    lit = await d.async_apply({ISLAND: claim(ISLAND, RED)}, lit, False)
+    assert held(fake) == {"glance_glow.a": {ISLAND: rr_look(RED)}}
+    assert issues.async_get_issue(DOMAIN, "room_routines_needed_a") is None
+    await d.async_stop()
+    rr.async_stop()
+
+
+@pytest.mark.usefixtures("stub_runtime")
+async def test_a_reload_keeps_holds_disabling_ends_them(hass: HomeAssistant, fake) -> None:
+    await fake_hold(fake, "glance_glow.a", "other.washer")
+    entry = await setup_entry(hass, house(alert("a", block("in", "stub_input",
+                                                           when=cond("input_boolean.a")))))
+    await fake_hold(fake, "glance_glow.a")
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert "glance_glow.a" in fake.holds
+    await hass.config_entries.async_set_disabled_by(entry.entry_id,
+                                                    ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert list(fake.holds) == ["other.washer"]
+
+
+@pytest.mark.usefixtures("stub_runtime")
+async def test_removal_ends_every_hold(hass: HomeAssistant, fake, caplog) -> None:
+    entry = await setup_entry(hass, house())
+    await fake_hold(fake, "glance_glow.a", "glance_glow.b", "other.washer")
+    assert (await hass.config_entries.async_remove(entry.entry_id))["require_restart"] is False
+    assert list(fake.holds) == ["other.washer"]
+
+    entry = await setup_entry(hass, house())
+    await fake_hold(fake, "glance_glow.a")
+    fake.set_up = False
+    with caplog.at_level(logging.WARNING):
+        await hass.config_entries.async_remove(entry.entry_id)
+    assert "glance_glow.a" in fake.holds
+    assert "Room Routines' page" in caplog.text
+
+
+async def fake_hold(fake: FakeRoomRoutines, *sources: str) -> None:
+    for source in sources:
+        await fake.hass.services.async_call("room_routines", "inform_start", {
+            "source": source, "lights": {ISLAND: {"rgb_color": [1, 2, 3]}}}, blocking=True)
+
+
+@pytest.mark.usefixtures("real_catalogue")
+async def test_a_deleted_alerts_hold_ends_after_the_reload(hass: HomeAssistant, hass_storage,
+                                                          fake) -> None:
+    for name in ("a", "b"):
+        hass.states.async_set(f"input_boolean.{name}", "on")
+    stored(hass_storage, RuntimeState(alerts={"a": AlertRuntime(mode=Mode.LIVE),
+                                              "b": AlertRuntime(mode=Mode.LIVE)}))
+    entry = await setup_entry(hass, house(rr_alert("a", [ISLAND], [255, 0, 0]),
+                                          rr_alert("b", [SHELF], [0, 255, 0])))
+    assert set(fake.holds) == {"glance_glow.a", "glance_glow.b"}
+    fake.flashes.clear()
+    hass.config_entries.async_update_entry(
+        entry, options=house(rr_alert("a", [ISLAND, PENDANT], [255, 0, 0])))
+    await hass.async_block_till_done()  # an alert removed: the entry reloads
+    assert set(fake.holds) == {"glance_glow.a"}
+    assert set(fake.holds["glance_glow.a"]["lights"]) == {ISLAND, PENDANT}
+    assert fake.flashes == []  # the first apply after a start never flashes
+    assert set(entry.runtime_data.state.lit_targets("room_routines")) == {ISLAND, PENDANT}
+
+
+@pytest.mark.usefixtures("real_catalogue")
+async def test_room_routines_arrives_after_glance_glow(hass: HomeAssistant,
+                                                       hass_storage) -> None:
+    hass.states.async_set("input_boolean.a", "on")
+    stored(hass_storage, RuntimeState(alerts={"a": AlertRuntime(mode=Mode.LIVE)}))
+    entry = await setup_entry(hass, house(rr_alert("a", [ISLAND], [255, 0, 0])))
+    issues = ir.async_get(hass)
+    assert issues.async_get_issue(DOMAIN, "room_routines_needed_a") is not None
+    assert entry.runtime_data.view("a").shown.state is AlertState.NEEDS_YOU  # reason unchanged
+    fake = FakeRoomRoutines(hass, ROOMS)
+    await hass.async_block_till_done()
+    assert set(fake.holds) == {"glance_glow.a"}
+    assert issues.async_get_issue(DOMAIN, "room_routines_needed_a") is None
