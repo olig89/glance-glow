@@ -86,11 +86,13 @@ class Light(BlockKind):
     order = 10
     title = "Light"
     description = ("Shows the alert on lights Glance Glow owns: each state's look, dimmed at "
-                   "night, off when there is nothing to show.")
+                   "night, off when there is nothing to show. For lights a Room Routines room "
+                   "controls, use the Room Routines light block.")
     schema = (
         Field("lights", ENTITY, "Lights", required=True, multiple=True, domains=("light",),
-              description="In order. Don't pick lights a Room Routines room controls. Each "
-                          "light's resting level and attention are set under House, Lights."),
+              description="In order. Not lights a Room Routines room controls: those go in a "
+                          "Room Routines light block. Each light's resting level and attention "
+                          "are set under House, Lights."),
     )
     example: ClassVar[dict[str, Any]] = {"lights": ["light.indicator_1"]}
 

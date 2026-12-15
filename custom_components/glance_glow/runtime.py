@@ -205,6 +205,7 @@ class GlanceGlowRuntime:
             driver.request_evaluation = self.async_request_evaluation
             driver.attach(self.room_routines)
             driver.house_lights = lambda: self.house.lights
+            driver.alert_name = self._alert_name
         self.actions = ActionRunner(hass)
         # Inputs from Home Assistant, kept by the adapters (from async_start).
         self.conditions: dict[str, ConditionAnswer] = {}
@@ -449,6 +450,10 @@ class GlanceGlowRuntime:
                 self._listeners.remove(listener)
 
         return remove
+
+    def _alert_name(self, alert_id: str) -> str:
+        alert = self.house.alert(alert_id)
+        return alert.name if alert is not None else alert_id
 
     def view(self, alert_id: str) -> AlertView | None:
         return self._views.get(alert_id)

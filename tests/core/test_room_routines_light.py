@@ -52,11 +52,13 @@ def claims(house: House, conditions=ON, **kw):
     return {c.target: c for c in run(house, conditions, **kw).claims["room_routines"]}
 
 
-def test_in_the_default_catalogue_but_not_listed_yet() -> None:
+def test_in_the_default_catalogue_and_listed() -> None:
     catalogue = default_catalogue()
     assert catalogue.get("room_routines_light") is RoomRoutinesLight
     assert catalogue.arbiter("room_routines") == RoomRoutinesLight.arbitrate
-    assert "room_routines_light" not in {k["kind"] for k in catalogue.listing()}
+    listed = {k["kind"]: k for k in catalogue.listing()}
+    assert listed["room_routines_light"]["output_kind"] == "room_routines"
+    assert "Room Routines light" in listed["light"]["description"]
 
 
 def test_one_claim_per_light_with_its_look() -> None:
