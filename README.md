@@ -5,7 +5,7 @@ that show, at a glance, what needs doing. The bins go out tomorrow, the washing 
 dishwasher is scheduled, the plants want water. Each alert has a state, a colour per state, a
 rule for when it clears, and optionally a button that does something about it.
 
-Status: **design**. See [docs/design.md](docs/design.md).
+Status: **design**. See [docs/design.md](docs/design.md) and the [v0.1 build plan](docs/v0.1-plan.md).
 
 Part of a family of integrations by the same author:
 [Room Routines](https://github.com/olig89/room-routines),
