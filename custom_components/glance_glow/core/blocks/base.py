@@ -40,6 +40,7 @@ from ..model import (
     Claims,
     ConditionAnswer,
     Effect,
+    LightSettings,
     LookSet,
     Mode,
     Press,
@@ -137,7 +138,7 @@ class EvalContext:
     other hooks). ``proposals`` are every input's proposals in this evaluation (empty for inputs
     and reactions). ``restart`` is True on the first evaluation after Home Assistant started:
     catch-up rules apply and nothing flashes. ``priority`` is the alert's place in the house list
-    (-1 for a Test override's render).
+    (-1 for a Test override's render). ``lights`` are the house's per-light settings.
     """
 
     now: datetime
@@ -160,6 +161,8 @@ class EvalContext:
     # proposed: for modifiers, outputs and next_run). An acknowledged set keeps an entry while its
     # occurrence is still proposed.
     proposals: tuple[Proposal, ...] = ()
+    # Each light's own settings (``House.lights``): resting level, default attention, brighten.
+    lights: Mapping[str, LightSettings] = field(default_factory=dict)
 
     def condition(self, path: str) -> ConditionAnswer:
         """This block's answer for the condition field at ``path`` (unknown until evaluated)."""

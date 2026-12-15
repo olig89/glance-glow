@@ -473,3 +473,121 @@ async def test_not_available_says_glance_glow_is_not_running(
     client = await hass_ws_client(hass)
     response = await _call(client, type=f"{DOMAIN}/set_mode", alert_id="washer_abc123", mode="live")
     assert response["error"] == {"code": "not_available", "message": "Glance Glow isn't running"}
+
+
+# ---- GG-26a2: the house's lights ---------------------------------------------------------------
+
+LIGHTS = {"light.indicator_1": {"resting_level": 40, "attention": "brighten",
+                                "brighten_seconds": 5, "brighten_level": 90},
+          "light.gone": {"resting_level": 20, "attention": "none", "brighten_seconds": 3,
+                         "brighten_level": 100}}
+
+
+@pytest.fixture
+async def lit_entry(hass: HomeAssistant) -> MockConfigEntry:
+    hass.data[CATALOGUE_KEY] = Catalogue((*STUB_KINDS, EffectLight))
+    entry = MockConfigEntry(domain=DOMAIN, options={
+        "alerts": [ALERT, SECOND], "house_blocks": [], "default_snooze_minutes": 60,
+        "lights": LIGHTS})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+@pytest.mark.parametrize("command", [
+    {"type": f"{DOMAIN}/save_alert", "alert": {**ALERT, "name": "Washer"}},
+    {"type": f"{DOMAIN}/save_alert", "alert": {"name": "New", "looks": {}, "blocks": []}},
+    {"type": f"{DOMAIN}/remove_alert", "alert_id": "bins_def456"},
+    {"type": f"{DOMAIN}/reorder", "order": ["bins_def456", "washer_abc123"]},
+    {"type": f"{DOMAIN}/save_house", "house_blocks": [], "default_snooze_minutes": 30},
+])
+async def test_every_save_keeps_the_lights(hass: HomeAssistant, lit_entry, hass_ws_client,
+                                           command) -> None:
+    client = await hass_ws_client(hass)
+    result = await _ok(client, **command)
+    assert result["ok"]
+    assert lit_entry.options["lights"] == LIGHTS
+
+
+async def test_save_house_sets_the_lights(hass: HomeAssistant, lit_entry, hass_ws_client) -> None:
+    hass.states.async_set("light.indicator_2", "off")
+    client = await hass_ws_client(hass)
+    result = await _ok(client, type=f"{DOMAIN}/save_house", house_blocks=[],
+                       default_snooze_minutes=60,
+                       lights={"light.indicator_2": {"resting_level": 30, "attention": "flash"},
+                               "light.gone": LIGHTS["light.gone"]})
+    assert result["ok"]
+    # A light Home Assistant doesn't know is kept, with a warning (never blocks the save).
+    assert result["warnings"] == [{"path": "lights[light.gone]",
+                                   "message": "Home Assistant doesn't know this light"}]
+    assert lit_entry.options["lights"] == {
+        "light.indicator_2": {"resting_level": 30, "attention": "flash",
+                              "brighten_seconds": 3, "brighten_level": 100},
+        "light.gone": LIGHTS["light.gone"]}
+    assert lit_entry.runtime_data.house.light("light.indicator_2").resting_level == 30
+
+
+async def test_save_house_refuses_bad_lights(hass: HomeAssistant, lit_entry, hass_ws_client) -> None:
+    client = await hass_ws_client(hass)
+    result = await _ok(client, type=f"{DOMAIN}/save_house", house_blocks=[],
+                       default_snooze_minutes=60,
+                       lights={"light.indicator_2": {"resting_level": 0, "attention": "default"},
+                               "switch.kettle": {}})
+    assert result["ok"] is False
+    assert {e["path"] for e in result["errors"]} == {
+        "lights[light.indicator_2].resting_level", "lights[light.indicator_2].attention",
+        "lights[switch.kettle]"}
+    assert lit_entry.options["lights"] == LIGHTS
+
+
+async def test_snapshot_has_the_lights_and_the_lights_alerts_use(
+        hass: HomeAssistant, lit_entry, hass_ws_client) -> None:
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/subscribe"})
+    await client.receive_json()
+    house = (await client.receive_json())["event"]["house"]
+    assert house["lights"] == LIGHTS
+    assert house["light_targets"] == []  # the stub alerts have no Light block
+
+
+async def test_look_capabilities_say_what_default_means(
+        hass: HomeAssistant, lit_entry, hass_ws_client) -> None:
+    client = await hass_ws_client(hass)
+    result = await _ok(client, type=f"{DOMAIN}/look_capabilities", blocks=[
+        {"kind": "effect_light", "settings": {"lights": ["light.indicator_1",
+                                                         "light.indicator_2"]}}])
+    assert result["lights"] == {
+        "light.indicator_1": LIGHTS["light.indicator_1"],
+        "light.indicator_2": {"resting_level": 100, "attention": "none",
+                              "brighten_seconds": 3, "brighten_level": 100}}
+
+
+async def test_the_old_scale_becomes_resting_levels_at_the_next_save(
+        hass: HomeAssistant, hass_ws_client, caplog) -> None:
+    hass.data[CATALOGUE_KEY] = Catalogue((*STUB_KINDS, EffectLight))
+    old = {**SECOND, "blocks": [
+        {"id": "l1", "kind": "light", "settings": {"lights": ["light.a", "light.b"],
+                                                    "scale": 30}},
+        {"id": "l2", "kind": "light", "settings": {"lights": ["light.b"], "scale": 60}}]}
+    entry = MockConfigEntry(domain=DOMAIN, options={"alerts": [old]})  # as 0.1 stored it
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert "light.b had different brightness scales" in caplog.text
+    assert entry.runtime_data.house.light("light.a").resting_level == 30
+    assert "lights" not in entry.options  # nothing written until a save
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/subscribe"})
+    await client.receive_json()
+    house = (await client.receive_json())["event"]["house"]
+    assert house["light_targets"] == ["light.a", "light.b"]
+    assert house["lights"]["light.b"]["resting_level"] == 30
+    await _ok(client, type=f"{DOMAIN}/reorder", order=["bins_def456"])
+    assert entry.options["lights"] == {
+        "light.a": {"resting_level": 30, "attention": "none", "brighten_seconds": 3,
+                    "brighten_level": 100},
+        "light.b": {"resting_level": 30, "attention": "none", "brighten_seconds": 3,
+                    "brighten_level": 100}}
+    # The old scales stay in the blocks (a downgrade keeps them).
+    assert [b["settings"]["scale"] for b in entry.options["alerts"][0]["blocks"]] == [30, 60]

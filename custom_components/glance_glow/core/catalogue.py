@@ -14,12 +14,24 @@ import functools
 import importlib
 import inspect
 import pkgutil
+import re
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 from .arbitration import first_live_claim_wins
 from .blocks.base import STAGE_ORDER, BlockKind, Stage, UnknownBlock
-from .model import DEFAULT_SNOOZE_MINUTES, Alert, AlertState, BlockConfig, House
+from .model import (
+    BRIGHTEN_LEVEL_RANGE,
+    BRIGHTEN_SECONDS_RANGE,
+    DEFAULT_SNOOZE_MINUTES,
+    LIGHT_ATTENTIONS,
+    RESTING_LEVEL_RANGE,
+    Alert,
+    AlertState,
+    BlockConfig,
+    House,
+    LightSettings,
+)
 from .schema import FieldError, iter_actions, iter_conditions, normalise_look, to_ha_form
 
 MIN_SNOOZE_MINUTES = 1
@@ -167,8 +179,9 @@ class Catalogue:
     def parse_house(self, data: Mapping[str, Any], known_ids: Collection[str] | None = None) \
             -> tuple[House, list[FieldError]]:
         """The whole house from the page or the options. Paths: ``alerts[1].blocks[0].when``,
-        ``house_blocks[0]``, ``default_snooze_minutes``. Alert ids must be unique and, when
-        ``known_ids`` is given (a reorder or a house save, which must not add alerts), known."""
+        ``house_blocks[0]``, ``default_snooze_minutes``, ``lights[light.x].resting_level``. Alert
+        ids must be unique and, when ``known_ids`` is given (a reorder or a house save, which must
+        not add alerts), known."""
         errors: list[FieldError] = []
         alerts = []
         seen: set[str] = set()
@@ -193,7 +206,9 @@ class Catalogue:
             errors.append(FieldError("default_snooze_minutes",
                                      f"must be {MIN_SNOOZE_MINUTES}-{MAX_SNOOZE_MINUTES} minutes"))
             snooze = DEFAULT_SNOOZE_MINUTES
-        return House(tuple(alerts), house_blocks, snooze), errors
+        lights, light_errors = parse_lights(data.get("lights") or {})
+        errors += light_errors
+        return House(tuple(alerts), house_blocks, snooze, lights), errors
 
     def parse_house_blocks(self, data: Sequence[Mapping[str, Any]]) \
             -> tuple[tuple[BlockConfig, ...], list[FieldError]]:
@@ -231,6 +246,54 @@ class Catalogue:
     def gestures(self) -> frozenset[str]:
         """Every gesture some kind reacts to (the HA layer builds buttons and actions from this)."""
         return frozenset().union(*(k.provides_gestures for k in self._kinds.values()))
+
+
+_LIGHT_NUMBERS = (
+    ("resting_level", RESTING_LEVEL_RANGE),
+    ("brighten_seconds", BRIGHTEN_SECONDS_RANGE),
+    ("brighten_level", BRIGHTEN_LEVEL_RANGE),
+)
+
+
+def parse_lights(data: Any) -> tuple[dict[str, LightSettings], list[FieldError]]:
+    """``House.lights`` from the page: format and ranges only (whether a light exists is the HA
+    layer's business, and never blocks a save: an entry for a removed light is kept). Missing
+    values take the defaults. Paths: ``lights[light.x].resting_level``."""
+    if not isinstance(data, Mapping):
+        return {}, [FieldError("lights", "must be a mapping of light to its settings")]
+    lights: dict[str, LightSettings] = {}
+    errors: list[FieldError] = []
+    default = LightSettings()
+    for entity_id, raw in data.items():
+        path = f"lights[{entity_id}]"
+        if not isinstance(entity_id, str) or not _LIGHT_ID.match(entity_id):
+            errors.append(FieldError(path, "not a light entity id"))
+            continue
+        if not isinstance(raw, Mapping):
+            errors.append(FieldError(path, "must be the light's settings"))
+            continue
+        values: dict[str, Any] = default.to_dict()
+        for key, (low, high) in _LIGHT_NUMBERS:
+            value = raw.get(key)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or value != int(value) or not low <= value <= high:
+                errors.append(FieldError(f"{path}.{key}", f"must be a whole number {low}-{high}"))
+                continue
+            values[key] = int(value)
+        attention = raw.get("attention")
+        if attention is not None:
+            if attention not in LIGHT_ATTENTIONS:
+                errors.append(FieldError(f"{path}.attention",
+                                         f"must be one of: {', '.join(LIGHT_ATTENTIONS)}"))
+            else:
+                values["attention"] = attention
+        lights[entity_id] = LightSettings(**values)
+    return lights, errors
+
+
+_LIGHT_ID = re.compile(r"^light\.[a-z0-9_]+$")
 
 
 def discover_kinds(package: str = __package__ + ".blocks") -> list[type[BlockKind]]:

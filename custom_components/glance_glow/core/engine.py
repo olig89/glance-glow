@@ -224,6 +224,7 @@ class _AlertRun:
             default_snooze_minutes=self.house.default_snooze_minutes,
             conditions=self.inp.conditions, calendars=self.inp.calendars,
             calendar_statuses=self.inp.calendar_status, shown=shown, proposals=self.proposed,
+            lights=self.house.lights,
         )
 
     def store(self, block: BlockKind, data: Slice) -> None:

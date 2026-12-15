@@ -155,11 +155,15 @@ def test_lights_keep_their_order_without_repeats() -> None:
     assert [c.target for c in result.claims["light"]] == [L2, L1]
 
 
-def test_scale_defaults_to_full() -> None:
+def test_the_old_scale_is_kept_in_stored_settings_but_no_longer_edited() -> None:
     settings, errors = Light.parse_settings({"lights": [L1]})
-    assert errors == [] and settings["scale"] == 100
-    _, errors = Light.parse_settings({"lights": ["switch.kettle"], "scale": 0})
-    assert {e.path for e in errors} == {"lights", "scale"}
+    assert errors == [] and "scale" not in settings
+    assert "scale" not in {f.name for f in Light.schema}
+    # A stored 0.1 scale survives a save untouched (a downgrade keeps it).
+    settings, errors = Light.parse_settings({"lights": [L1], "scale": 40})
+    assert errors == [] and settings["scale"] == 40
+    _, errors = Light.parse_settings({"lights": ["switch.kettle"]})
+    assert {e.path for e in errors} == {"lights"}
 
 
 def test_look_capabilities_lists_the_lights_effects() -> None:
