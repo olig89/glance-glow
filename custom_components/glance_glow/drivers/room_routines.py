@@ -28,6 +28,15 @@ of its own Informs, in any room mode, and hands them back when the hold ends.
   never left in place.
 - ``lit`` for this kind: the lights held after successful calls.
 - **Press feedback** isn't sent to room lights: only Room Routines writes them.
+- **Reconcile.** Room Routines' events only refresh the adapter's cache, mark this driver dirty
+  and ask for an evaluation. On the first apply after a start (holds survive Glance Glow's
+  restarts and reloads) and after each such change, every ``glance_glow.*`` hold the decision
+  doesn't want is ended (a deleted alert, a changed config).
+- **Room Routines unavailable** (missing, older than 0.18.0, or not answering): nothing is sent,
+  the alerts' reasons don't change, what was sent is remembered, and each alert gets the repair
+  issue ``room_routines_needed_<alert id>``; it all goes again once Room Routines is back.
+- ``async_stop`` (a reload) leaves the holds; disabling or removing the entry ends them all
+  (``async_end_all_holds``, in ``__init__.py``).
 """
 
 from __future__ import annotations
@@ -41,7 +50,7 @@ from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 
-from ..adapters.room_routines import Outcome, RoomRoutines, source_for
+from ..adapters.room_routines import SOURCE_PREFIX, Outcome, RoomRoutines, source_for
 from ..const import DOMAIN
 from ..core.arbitration import Decision
 from ..core.model import ATTENTION_BRIGHTEN, ATTENTION_FLASH, Claim, Look
@@ -50,6 +59,7 @@ from . import OutputDriver
 _LOGGER = logging.getLogger(__package__)
 
 ISSUE_NOT_HOLDABLE = "room_routines_not_holdable"
+ISSUE_NEEDED = "room_routines_needed"
 
 
 def hold_look(look: Look) -> dict[str, Any]:
@@ -90,7 +100,19 @@ class RoomRoutinesDriver(OutputDriver):
         self._effect_warned: set[str] = set()
         self._issues: dict[str, tuple[str, ...]] = {}  # alert id → lights it can't hold
         self._brighten: dict[str, _Brighten] = {}  # light → its brighten while it lasts
+        self._needed: set[str] = set()  # alerts with the "Room Routines is needed" issue
+        # Room Routines changed (or this is the first apply since a start): end every
+        # glance_glow.* hold the decision doesn't want (a deleted alert, a light left a room).
+        self._dirty = True
         self._stopped = False
+
+    def attach(self, room_routines: RoomRoutines) -> None:
+        super().attach(room_routines)
+        room_routines.async_add_listener(self._room_routines_changed)
+
+    def _room_routines_changed(self) -> None:
+        """Only marks: the runtime's evaluation (requested too) does the work."""
+        self._dirty = True
 
     @property
     def _rr(self) -> RoomRoutines:
@@ -105,16 +127,26 @@ class RoomRoutinesDriver(OutputDriver):
         now_lit = set(lit)
         wanted, not_holdable = self._wanted(decision, rr, restart)
         if not rr.available:
+            # Nothing is sent and what was sent is remembered; retried once Room Routines is
+            # back (it marks the driver dirty and asks for an evaluation).
+            self._update_needed(set(wanted) | set(self._sent))
             return now_lit
+        self._update_needed(set())
+        all_ok = True
+        if self._dirty:
+            all_ok = await self._async_reconcile(wanted)
         # Holds that only start or grow first, then those that shrink, then the ends: a light
         # moving between alerts is always in some hold.
         for alert_id, group in sorted(wanted.items(), key=lambda item: self._shrinks(*item)):
-            refused = await self._async_send(alert_id, group, now_lit)
+            refused, ok = await self._async_send(alert_id, group, now_lit)
+            all_ok = all_ok and ok
             if refused:
                 not_holdable.setdefault(alert_id, set()).update(refused)
         for alert_id in [a for a in self._sent if a not in wanted]:
-            await self._async_end(alert_id, now_lit)
+            all_ok = await self._async_end(alert_id, now_lit) and all_ok
         self._update_issues(not_holdable)
+        if all_ok:  # every hold is as sent: lit is exactly what they hold
+            now_lit = {light for hold in self._sent.values() for light in hold.lights}
         return now_lit
 
     async def async_flash(self, targets: Iterable[str], cap: int | None = None) -> None:
@@ -217,9 +249,27 @@ class RoomRoutinesDriver(OutputDriver):
 
     # --- sending ------------------------------------------------------------------------------
 
+    async def _async_reconcile(self, wanted: Mapping[str, _Wanted]) -> bool:
+        """End Glance Glow's holds that nothing wants and this driver doesn't know (it ends the
+        ones it knows itself). True when every one was ended."""
+        ok = True
+        for source in list(self._rr.holds()):
+            alert_id = source.removeprefix(SOURCE_PREFIX)
+            if not source.startswith(SOURCE_PREFIX) or alert_id in wanted \
+                    or alert_id in self._sent:
+                continue
+            result = await self._rr.async_end(source)
+            if result.ok:
+                _LOGGER.debug("Ended %s: no alert shows on it any more", source)
+            ok = ok and result.ok
+        if ok:
+            self._dirty = False
+        return ok
+
     async def _async_send(self, alert_id: str, group: _Wanted,
-                          now_lit: set[str]) -> set[str]:
-        """Start or replace the alert's hold. Returns the lights Room Routines refused."""
+                          now_lit: set[str]) -> tuple[set[str], bool]:
+        """Start or replace the alert's hold. Returns the lights Room Routines refused, and
+        whether the hold is now as sent."""
         rr = self._rr
         source = source_for(alert_id)
         lights, looks = dict(group.lights), dict(group.looks)
@@ -233,11 +283,11 @@ class RoomRoutinesDriver(OutputDriver):
                                           flash=flash, effect=effect)
             if result.ok:
                 self._record(alert_id, _Hold(lights, flash, effect), now_lit)
-                return refused
+                return refused, True
             if result.outcome is Outcome.UNAVAILABLE:
                 _LOGGER.debug("Room Routines is unavailable: %s not sent (%s)", source,
                               result.reason)
-                return refused
+                return refused, False
             # Refused: Room Routines' rooms were just read again. Keep what it can hold now.
             holdable = rr.holdable()
             keep = {light: look for light, look in lights.items() if light in holdable}
@@ -248,15 +298,15 @@ class RoomRoutinesDriver(OutputDriver):
             refused |= set(lights) - set(keep)
             lights = keep
             looks = {light: looks[light] for light in keep}
-        await self._async_end(alert_id, now_lit)
-        return refused
+        return refused, await self._async_end(alert_id, now_lit)
 
-    async def _async_end(self, alert_id: str, now_lit: set[str]) -> None:
+    async def _async_end(self, alert_id: str, now_lit: set[str]) -> bool:
         result = await self._rr.async_end(source_for(alert_id))
         if result.ok:
             self._record(alert_id, None, now_lit)
         else:
             _LOGGER.debug("Ending %s failed: %s", source_for(alert_id), result.reason)
+        return result.ok
 
     def _record(self, alert_id: str, hold: _Hold | None, now_lit: set[str]) -> None:
         old = self._sent.pop(alert_id, None)
@@ -269,6 +319,19 @@ class RoomRoutinesDriver(OutputDriver):
             now_lit.update(other.lights)
 
     # --- repair issues ------------------------------------------------------------------------
+
+    def _update_needed(self, alert_ids: set[str]) -> None:
+        """One issue per alert while Room Routines (0.18.0 or later) isn't there to hold its
+        lights."""
+        for alert_id in self._needed - alert_ids:
+            ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_NEEDED}_{alert_id}")
+        for alert_id in alert_ids - self._needed:
+            ir.async_create_issue(
+                self.hass, DOMAIN, f"{ISSUE_NEEDED}_{alert_id}", is_fixable=False,
+                is_persistent=False, severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_NEEDED,
+                translation_placeholders={"alert": self.alert_name(alert_id)})
+        self._needed = set(alert_ids)
 
     def _update_issues(self, not_holdable: Mapping[str, set[str]]) -> None:
         current = {alert_id: tuple(sorted(lights))
