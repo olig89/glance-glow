@@ -18,13 +18,18 @@ from pytest_homeassistant_custom_component.common import (
 )
 
 from custom_components.glance_glow import runtime as runtime_module
-from custom_components.glance_glow.adapters.room_routines import ISSUE_ID, room_routines_lights
+from custom_components.glance_glow.adapters.room_routines import (
+    ISSUE_ID,
+    RoomRoutines,
+    room_routines_lights,
+)
 from custom_components.glance_glow.const import DOMAIN
 from custom_components.glance_glow.core.catalogue import Catalogue, discover_kinds
 from custom_components.glance_glow.core.model import Claim, LightSettings, Look, LookSet, Mode
 from custom_components.glance_glow.core.state import AlertRuntime, RuntimeState
 from custom_components.glance_glow.drivers.light import LightDriver
 
+from .fake_room_routines import FakeRoomRoutines, room
 from .helpers import TEST_KINDS, alert, block, cond, house, setup_entry, stored
 
 L1, L2 = "light.indicator_1", "light.indicator_2"
@@ -72,9 +77,14 @@ def lights(hass: HomeAssistant) -> Lights:
 
 @pytest.fixture
 async def driver(hass: HomeAssistant):
+    """As the runtime makes it: with the entry's ``RoomRoutines`` (the guard reads its rooms)."""
+    rr = RoomRoutines(hass)
+    rr.async_listen()
     d = LightDriver(hass)
+    d.attach(rr)
     yield d
     await d.async_stop()
+    rr.async_stop()
 
 
 def claim(target: str, looks: LookSet | None, token: str | None = None,
@@ -223,8 +233,9 @@ async def test_press_feedback_flashes_the_current_look(hass, lights, driver) -> 
 
 
 def room_routines(hass: HomeAssistant, lights: list[str]) -> MockConfigEntry:
-    """Room Routines' private options layout, as of its current release: ``rooms.<id>.lights``.
-    If this contract changes, the guard in ``adapters/room_routines.py`` must follow."""
+    """Room Routines before 0.18.0: its private options layout, ``rooms.<id>.lights``. The guard
+    falls back to it until the minimum supported Room Routines is 0.18.0; if this layout changes
+    before then, ``adapters/room_routines.py`` must follow."""
     entry = MockConfigEntry(domain="room_routines", state=ConfigEntryState.LOADED,
                             options={"rooms": {"a1b2c3d4": {"name": "Kitchen",
                                                             "lights": lights}}})
@@ -239,8 +250,7 @@ async def test_room_routines_contract(hass: HomeAssistant) -> None:
     assert room_routines_lights(hass) == {L1, "light.kitchen"}
 
 
-async def test_the_guard_never_sends_to_a_room_light_and_raises_an_issue(
-        hass, lights, driver) -> None:
+async def test_the_guard_on_an_older_room_routines(hass, lights, driver) -> None:
     lights.add(L1)
     lights.add(L2)
     entry = room_routines(hass, [L1])
@@ -257,6 +267,35 @@ async def test_the_guard_never_sends_to_a_room_light_and_raises_an_issue(
                              claimed=(L1, L2))
     assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_ID) is None
     assert lights.take() == [on(L1, RED.looks[0])]
+
+
+async def test_the_guard_reads_get_rooms(hass, lights, driver) -> None:
+    """Room Routines 0.18.0: every room's lights, power circuits included, are never written,
+    flashed or tried; the last known rooms hold while Room Routines reloads."""
+    circuit = "light.kitchen_circuit"
+    for target in (L1, L2, circuit):
+        lights.add(target)
+    fake = FakeRoomRoutines(hass, {"kitchen": room("Kitchen", [L1, circuit], power=[circuit])})
+    await hass.async_block_till_done()  # Room Routines loaded: its rooms are read
+    decision = {t: claim(t, RED) for t in (L1, L2, circuit)}
+    lit = await driver.async_apply(decision, (), False, claimed=tuple(decision))
+    assert lights.take() == [on(L2, RED.looks[0])]
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_ID)
+    assert issue.translation_placeholders == {"lights": f"{L1}, {circuit}"}
+    await driver.async_flash([L1, circuit])
+    driver.house_lights = lambda: {L1: LightSettings(attention="flash")}
+    assert await driver.async_try(L1) is False
+    assert lights.take() == []
+    fake.unload()  # reloading: get_rooms answers nothing, the guard keeps the last rooms
+    await hass.async_block_till_done()
+    await driver.async_apply(decision, lit, False, claimed=tuple(decision))
+    assert lights.take() == []
+    fake.load({"kitchen": room("Kitchen", [circuit], power=[circuit])})  # L1 left the room
+    await hass.async_block_till_done()
+    await driver.async_apply(decision, lit, False, claimed=tuple(decision))
+    assert lights.take() == [on(L1, RED.looks[0])]
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_ID)
+    assert issue.translation_placeholders == {"lights": circuit}
 
 
 # --- in the runtime ---------------------------------------------------------------------------
