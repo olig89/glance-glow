@@ -296,3 +296,51 @@ async def test_flash_once_and_not_after_a_restart(hass: HomeAssistant, hass_stor
     await hass.async_block_till_done()
     assert lights.take() == [("turn_off", {"entity_id": L1})]
     assert entry.runtime_data.state.lit_targets("light") == ()
+
+
+async def test_effects_match_ignoring_case_in_the_lights_spelling(hass, lights, driver,
+                                                                  caplog) -> None:
+    lights.add(L1, effects=["None", "pulse"])
+    lights.add(L2, effects=["Rainbow"])
+    await driver.async_apply({L1: claim(L1, PULSE), L2: claim(L2, PULSE)}, (), False)
+    assert lights.take() == [on(L1, PULSE.looks[0], effect="pulse"), on(L2, PULSE.looks[0])]
+    assert caplog.text.count("light.indicator_2 has no effect 'Pulse'") == 1
+    other = LookSet.single(Look((0, 0, 255), 50, effect="Pulse"))
+    await driver.async_apply({L1: claim(L1, PULSE), L2: claim(L2, other)}, (L1, L2), False)
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"
+                and "has no effect" in r.getMessage()]
+    assert len(warnings) == 1  # once per light
+
+
+async def test_alternation_resumes_after_a_press_flash(hass, lights, driver, freezer) -> None:
+    lights.add(L1, flash=True)
+    both = LookSet((RED.looks[0], GREEN.looks[0]), period=3)
+    await driver.async_apply({L1: claim(L1, both)}, (), False)
+    lights.take()
+    await driver.async_flash([L1])  # cancels the alternation timer
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, RED.looks[0], flash="short")]
+    freezer.tick(timedelta(seconds=2.5))  # the flash settles: the look again
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert lights.take() == [on(L1, RED.looks[0])]
+    for expected in (GREEN, RED):
+        freezer.tick(timedelta(seconds=3))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+        assert lights.take() == [on(L1, expected.looks[0])]
+
+
+async def test_a_stopped_driver_sends_nothing_more(hass, lights, driver) -> None:
+    lights.add(L1)
+    await driver.async_apply({L1: claim(L1, RED)}, (), False)
+    lights.take()
+    hass.states.async_set(L1, "unavailable")
+    await hass.async_block_till_done()
+    await driver.async_stop()
+    lights.add(L1)  # it comes back after the stop
+    await hass.async_block_till_done()
+    light = driver._lights[L1]
+    await driver._async_resend(L1, light)
+    await driver._async_reassert(L1, light)
+    assert lights.take() == []

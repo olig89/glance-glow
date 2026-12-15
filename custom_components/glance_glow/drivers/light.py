@@ -1,8 +1,8 @@
 """The Light driver: sends the Light arbitration's decisions to Home Assistant lights.
 
 - A claim's look → ``light.turn_on`` with ``rgb_color``, ``brightness_pct`` and ``effect`` (only
-  if the light's ``effect_list`` has it; otherwise without, logged at debug). No claim →
-  ``light.turn_off``.
+  if the light's ``effect_list`` has it, matched ignoring case and sent in the light's own
+  spelling; otherwise without, with a warning once per light). No claim → ``light.turn_off``.
 - **Leaving an effect**: when the light shows an effect (or we last sent one) and the new look has
   none, send the light's "no effect" entry (``off`` or ``None``, whichever its ``effect_list``
   has), else turn it off and on.
@@ -14,7 +14,8 @@
   light per hour and retried on the next evaluation, or when the light returns.
 - A light that is unavailable (or missing) isn't sent to; when it comes back from
   ``unavailable`` its current look is sent again.
-- A LookSet of several looks alternates: one timer per light while needed.
+- A LookSet of several looks alternates: one timer per light while needed (resumed after a press
+  flash).
 - Calls per light are awaited, a few at a time.
 - **Room Routines guard**: a light a Room Routines room controls is never sent to; a repair issue
   names it (``adapters/room_routines.py``).
@@ -73,6 +74,7 @@ class _Light:
     alternate_index: int = 0
     settle: CALLBACK_TYPE | None = None
     failed_logged: datetime | None = None
+    effect_warned: bool = False  # warned once that it lacks an effect a look asks for
 
     def cancel_timers(self) -> None:
         for name in ("alternate", "settle"):
@@ -192,8 +194,14 @@ class LightDriver(OutputDriver):
                                 "brightness_pct": look.brightness}
         if look.effect:
             effects = [str(e) for e in state.attributes.get("effect_list") or ()]
-            if look.effect in effects:
-                data["effect"] = look.effect
+            wanted = look.effect.casefold()
+            match = next((e for e in effects if e.casefold() == wanted), None)
+            if match is not None:
+                data["effect"] = match  # the light's own spelling
+            elif not light.effect_warned:
+                light.effect_warned = True
+                _LOGGER.warning("%s has no effect %r (it offers: %s); showing the look without it",
+                                target, look.effect, ", ".join(effects) or "none")
             else:
                 _LOGGER.debug("%s has no effect %r; sending the look without it", target,
                               look.effect)
@@ -270,18 +278,25 @@ class LightDriver(OutputDriver):
         return settled
 
     async def _async_reassert(self, target: str, light: _Light) -> None:
+        """Back to what the light should show (after a flash), and its alternation again."""
+        if self._stopped:
+            return
         state = self._available(target)
         if state is None or not light.decided:
             return
+        looks = light.desired
         try:
             async with self._semaphore:
-                if light.desired is None:
+                if looks is None:
                     await self._call("turn_off", {"entity_id": target})
                 else:
-                    look = light.desired.looks[light.alternate_index % len(light.desired.looks)]
+                    look = looks.looks[light.alternate_index % len(looks.looks)]
                     await self._async_send_look(target, look, state, light)
         except Exception as err:  # noqa: BLE001
             self._failed(target, light, err)
+        if looks is not None and len(looks.looks) > 1 and light.desired == looks \
+                and light.alternate is None and not self._stopped:
+            self._schedule_alternation(target, light, looks)
 
     def _schedule_alternation(self, target: str, light: _Light, looks: LookSet) -> None:
         @callback
@@ -336,7 +351,7 @@ class LightDriver(OutputDriver):
                                     "glance_glow light returned")
 
     async def _async_resend(self, target: str, light: _Light) -> None:
-        if target in room_routines_lights(self.hass):
+        if self._stopped or target in room_routines_lights(self.hass):
             return
         if await self._async_send(target, light, flash=False):
             self.request_evaluation()  # the runtime records what is lit now
