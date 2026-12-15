@@ -124,3 +124,64 @@ test("the look editor offers the outputs' effects and stores no effect as null",
   assert.deepEqual(fromLookForm({ color: [1, 2, 3], brightness: 40, effect: "none" }), { color: [1, 2, 3], brightness: 40, effect: null, flash: false });
   assert.deepEqual(fromLookForm({ color: [1, 2, 3], effect: "pulse", flash: true }), { color: [1, 2, 3], brightness: 100, effect: "pulse", flash: true });
 });
+
+const KINDS = {
+  latch: { stages: ["input"] },
+  entity_state: { stages: ["input"] },
+  acknowledge: { stages: ["modifier", "reaction"] },
+  run_action: { stages: ["reaction"] },
+  light: { stages: ["output"] },
+};
+const kindOf = (k) => KINDS[k] || null;
+
+test("blocks group by first stage for display; the stored order is untouched", async () => {
+  const { groupBlocks } = await import("../../custom_components/glance_glow/www/glance-glow-panel.js");
+  const blocks = [{ kind: "light" }, { kind: "run_action" }, { kind: "latch" }, { kind: "acknowledge" }, { kind: "from_the_future" }];
+  const before = JSON.stringify(blocks);
+  const g = groupBlocks(blocks, kindOf);
+  assert.deepEqual(Object.fromEntries(Object.entries(g).map(([s, items]) => [s, items.map((i) => i.index)])), {
+    output: [0],
+    reaction: [1],
+    input: [2],
+    modifier: [3], // dual-stage: shown once, under its first stage
+    unknown: [4],
+  });
+  assert.equal(JSON.stringify(blocks), before);
+});
+
+test("moving a block swaps it with the next one of its group, nothing else moves", async () => {
+  const { moveInStage } = await import("../../custom_components/glance_glow/www/glance-glow-panel.js");
+  const blocks = [{ kind: "latch", id: "a" }, { kind: "light", id: "o" }, { kind: "entity_state", id: "b" }, { kind: "run_action", id: "r" }];
+  assert.deepEqual(moveInStage(blocks, 2, -1, kindOf).map((b) => b.id), ["b", "o", "a", "r"]);
+  assert.deepEqual(moveInStage(blocks, 0, -1, kindOf).map((b) => b.id), ["a", "o", "b", "r"]);
+  assert.deepEqual(moveInStage(blocks, 3, 1, kindOf).map((b) => b.id), ["a", "o", "b", "r"]);
+});
+
+test("press order moves among the reacting blocks only", async () => {
+  const { moveAmong } = await import("../../custom_components/glance_glow/www/glance-glow-panel.js");
+  const reacts = (b) => ["acknowledge", "run_action"].includes(b.kind);
+  const blocks = [{ kind: "latch", id: "in" }, { kind: "run_action", id: "run" }, { kind: "acknowledge", id: "ack" }, { kind: "light", id: "out" }];
+  assert.deepEqual(moveAmong(blocks, 2, -1, reacts).map((b) => b.id), ["in", "ack", "run", "out"]);
+});
+
+test("a cleared multi-select is sent as [] (a missing key would bring its default back)", async () => {
+  const { keepEmptyLists } = await import("../../custom_components/glance_glow/www/glance-glow-panel.js");
+  const schema = [
+    { name: "gestures", selector: { select: { multiple: true, options: [] } } },
+    { name: "lights", selector: { entity: { multiple: true } } },
+    { name: "when", selector: { condition: {} } },
+    { name: "kinds", selector: { object: { multiple: true, fields: {} } } },
+    { name: "look", selector: { object: { fields: {} } } },
+    { name: "state", selector: { select: { options: [] } } },
+  ];
+  const before = { state: "needs_you", gestures: ["press"], when: [{ condition: "state" }], kinds: [{}], lights: ["light.indicator_1"] };
+  assert.deepEqual(keepEmptyLists(schema, { state: "needs_you", lights: ["light.indicator_1"] }, before), {
+    state: "needs_you",
+    lights: ["light.indicator_1"],
+    gestures: [],
+    when: [],
+    kinds: [],
+  });
+  // Never set: left out, so the field's default applies on save.
+  assert.deepEqual(keepEmptyLists(schema, { state: "needs_you" }, { state: "running" }), { state: "needs_you" });
+});
