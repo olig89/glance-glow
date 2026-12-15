@@ -83,7 +83,7 @@ async def test_saving_checks_room_lights_both_ways(hass: HomeAssistant, entry,
 async def test_saving_without_room_routines(hass: HomeAssistant, entry, hass_ws_client) -> None:
     client = await hass_ws_client(hass)
     result = await save(client, washer(rr_block(ISLAND)))
-    assert errors(result) == {"blocks[1]": "Needs Room Routines 0.18.0 or later: none is loaded"}
+    assert errors(result) == {"blocks[1]": "Needs Room Routines 0.18.1 or later: none is loaded"}
     assert (await save(client, washer(light_block(ISLAND))))["ok"]  # no rooms to guard
 
 
@@ -96,7 +96,7 @@ async def test_saving_with_an_older_room_routines(hass: HomeAssistant, entry,
     client = await hass_ws_client(hass)
     assert "blocks[1].lights" in errors(await save(client, washer(light_block(ISLAND))))
     assert errors(await save(client, washer(rr_block(ISLAND)))) == {
-        "blocks[1]": "Needs Room Routines 0.18.0 or later: none is loaded"}
+        "blocks[1]": "Needs Room Routines 0.18.1 or later: none is loaded"}
 
 
 def rr_lights_field(result: dict[str, Any]) -> dict[str, Any]:
@@ -109,7 +109,7 @@ async def test_the_picker_offers_holdable_lights_only(hass: HomeAssistant, entry
     client = await hass_ws_client(hass)
     field = rr_lights_field(await _call(client, type=f"{DOMAIN}/catalogue"))
     assert field["selector"]["entity"]["include_entities"] == []  # offers nothing...
-    assert field["description"].startswith("Needs Room Routines 0.18.0 or later")  # ...why
+    assert field["description"].startswith("Needs Room Routines 0.18.1 or later")  # ...why
     FakeRoomRoutines(hass, ROOMS)
     await hass.async_block_till_done()
     field = rr_lights_field(await _call(client, type=f"{DOMAIN}/catalogue"))
@@ -143,7 +143,66 @@ async def test_the_room_light_starting_point_saves_once_its_light_is_picked(
     alert = starting_point("appliance_finished_room_light").alert()
     del alert["id"]
     assert errors(await save(client, alert)) == {
-        "blocks[2].lights": "Room Routines can't hold light.room_light: pick lights in a Room "
+        "blocks[2].lights": "Room Routines can't hold light.example_shelf: pick lights in a Room "
                             "Routines room (not one that only powers a room's lights)"}
     alert["blocks"][2]["settings"]["lights"] = [SHELF]
     assert (await save(client, alert))["ok"]
+
+
+# --- GG-27: only what a save adds or changes is refused -------------------------------------
+
+
+async def test_lights_an_alert_already_had_are_warnings(hass: HomeAssistant, entry,
+                                                        hass_ws_client) -> None:
+    client = await hass_ws_client(hass)
+    # Saved before Room Routines (or the light) was in a room.
+    saved = await save(client, washer(light_block(INDICATOR, ISLAND), rr_block(SHELF)))
+    assert saved["ok"] is False  # no Room Routines yet: a new RR block is refused
+    saved = await save(client, washer(light_block(INDICATOR, ISLAND)))
+    assert saved["ok"] and saved["warnings"] == []
+    alert = saved["alert"]
+    fake = FakeRoomRoutines(hass, ROOMS)
+    await hass.async_block_till_done()
+    alert["name"] = "Washer (renamed)"
+    result = await save(client, alert)  # the island was already there: saved, with a warning
+    assert result["ok"]
+    assert [w["path"] for w in result["warnings"]] == ["blocks[1].lights"]
+    assert "A Room Routines room controls light.island" in result["warnings"][0]["message"]
+    alert["blocks"][1]["settings"]["lights"] = [INDICATOR, ISLAND, SHELF]  # adds a room light
+    result = await save(client, alert)
+    assert errors(result) == {"blocks[1].lights": "A Room Routines room controls light.shelf: "
+                                                  "use a Room Routines light block for it"}
+    # An RR block whose light later left its room: a warning; a new such light: refused.
+    alert["blocks"][1]["settings"]["lights"] = [INDICATOR]
+    alert["blocks"].append(rr_block(SHELF))
+    saved = await save(client, alert)
+    assert saved["ok"]
+    fake.load({"kitchen": room("Kitchen", [ISLAND])})
+    await hass.async_block_till_done()
+    alert = saved["alert"]
+    result = await save(client, alert)
+    assert result["ok"] and "Room Routines can't hold light.shelf" in \
+        result["warnings"][0]["message"]
+
+
+async def test_a_room_routines_block_saves_while_room_routines_is_down(
+        hass: HomeAssistant, entry, hass_ws_client) -> None:
+    fake = FakeRoomRoutines(hass, ROOMS)
+    fake.unload()  # reloading: get_rooms answers nothing, its actions are still there
+    await hass.async_block_till_done()
+    client = await hass_ws_client(hass)
+    result = await save(client, washer(rr_block(ISLAND)))
+    assert result["ok"]
+    assert result["warnings"][0]["path"] == "blocks[1]"
+    assert "saved without checking its lights" in result["warnings"][0]["message"]
+
+
+async def test_the_picker_is_disabled_without_room_routines(hass: HomeAssistant, entry,
+                                                            hass_ws_client) -> None:
+    client = await hass_ws_client(hass)
+    field = rr_lights_field(await _call(client, type=f"{DOMAIN}/catalogue"))
+    assert field["disabled"] is True and field["why"].startswith("Needs Room Routines 0.18.1")
+    FakeRoomRoutines(hass, ROOMS)
+    await hass.async_block_till_done()
+    field = rr_lights_field(await _call(client, type=f"{DOMAIN}/catalogue"))
+    assert "disabled" not in field and "why" not in field

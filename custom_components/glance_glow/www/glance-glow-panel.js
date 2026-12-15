@@ -620,7 +620,8 @@ class GlanceGlowPanel extends Base {
       return this._render();
     }
     this._editor = null;
-    this._notice = { text: `${result.alert.name} saved.` };
+    const warnings = (result.warnings || []).map((w) => w.message);
+    this._notice = { text: [`${result.alert.name} saved.`, ...warnings].join(" ") };
     this._openAlert(result.alert.id);
   }
 

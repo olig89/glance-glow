@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -38,7 +38,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from .adapters.conditions import async_alert_condition_errors, async_validation_error
-from .adapters.room_routines import RoomRoutines
+from .adapters.room_routines import ROOM_ROUTINES, SERVICE_GET_ROOMS, RoomRoutines
 from .const import DOMAIN, EVENT_LOGBOOK, SIGNAL_UPDATE, VERSION
 from .core.blocks.base import Stage, UnknownBlock
 from .core.blocks.light import KIND as LIGHT_KIND
@@ -291,16 +291,20 @@ def ws_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConnection
 # ---- the catalogue ---------------------------------------------------------------------------
 
 
+PAGE_TIMEOUT = 10  # seconds a page's request waits for Room Routines' rooms
+
+
 async def _async_room_routines(hass: HomeAssistant, entry: ConfigEntry | None) -> RoomRoutines:
-    """Room Routines' rooms, read now: the runtime's link (its cache refreshed), or a one-off
-    one while the entry isn't loaded. A failed read keeps the last known rooms."""
+    """Room Routines' rooms, read now (bounded: a page waits at most ``PAGE_TIMEOUT``): the
+    runtime's link (its cache refreshed), or a one-off one while the entry isn't loaded. A
+    failed read keeps the last known rooms."""
     runtime = _runtime(entry) if entry is not None else None
     rr = runtime.room_routines if runtime is not None else RoomRoutines(hass)
-    await rr.async_refresh()
+    await rr.async_refresh(timeout=PAGE_TIMEOUT)
     return rr
 
 
-NEEDS_ROOM_ROUTINES = "Needs Room Routines 0.18.0 or later"
+NEEDS_ROOM_ROUTINES = "Needs Room Routines 0.18.1 or later"
 
 
 def _room_routines_ready(rr: RoomRoutines) -> str | None:
@@ -310,6 +314,16 @@ def _room_routines_ready(rr: RoomRoutines) -> str | None:
     if not rr.answered:
         return "Room Routines hasn't listed its rooms (is it set up?)"
     return None
+
+
+def _room_routines_down(rr: RoomRoutines) -> bool:
+    """Room Routines 0.18 or later is set up but not answering now (reloading, starting):
+    not the same as missing or too old."""
+    if not rr.present:
+        return False
+    hass = rr.hass
+    return ROOM_ROUTINES not in hass.config.components \
+        or hass.services.has_service(ROOM_ROUTINES, SERVICE_GET_ROOMS)
 
 
 def _with_room_lights(listing: list[dict[str, Any]], cat: Catalogue,
@@ -326,36 +340,62 @@ def _with_room_lights(listing: list[dict[str, Any]], cat: Catalogue,
                 description=f"{why}: no light can be picked." if why else fld.description)
         if fld.type == ENTITY and fld.name == "lights" else fld
         for fld in kind.schema)
+    form = to_ha_form(schema)
+    if why:  # nothing to pick: the field says why and can't be opened
+        for field_item in form:
+            if field_item["name"] == "lights":
+                field_item["disabled"] = True
+                field_item["why"] = why
     for item in listing:
         if item["kind"] == ROOM_LIGHT_KIND:
-            item["schema"] = to_ha_form(schema)
+            item["schema"] = form
     return listing
 
 
-def _room_light_errors(alert: Alert, rr: RoomRoutines) -> list[FieldError]:
-    """A Room Routines light block's lights must each be holdable; a Light block's must be in
-    no Room Routines room (power circuits included)."""
+def _room_light_problems(alert: Alert, rr: RoomRoutines,
+                         stored: Alert | None) -> tuple[list[FieldError], list[FieldError]]:
+    """(errors, warnings). A Room Routines light block's lights must each be holdable; a Light
+    block's must be in no Room Routines room (power circuits included). Only what this save
+    adds or changes is refused: a light or block already stored that way is a warning (it
+    still runs as before, skipped or left out with a repair issue). A Room Routines light block
+    saves with a warning while Room Routines is set up but not answering."""
     errors: list[FieldError] = []
+    warnings: list[FieldError] = []
+    old_blocks = {b.id: b for b in stored.blocks} if stored is not None else {}
     room_lights = rr.room_lights()
+
+    def report(path: str, lights: list[str], old: set[str], message: Callable[[list[str]], str]
+               ) -> None:
+        if new := [x for x in lights if x not in old]:
+            errors.append(FieldError(path, message(new)))
+        if kept := [x for x in lights if x in old]:
+            warnings.append(FieldError(path, message(kept)))
+
     for index, block in enumerate(alert.blocks):
+        old = old_blocks.get(block.id)
+        same_kind = old is not None and old.kind == block.kind
+        old_lights = {x for x in (old.settings.get("lights") or ()) if isinstance(x, str)} \
+            if same_kind else set()
         lights = [x for x in block.settings.get("lights") or () if isinstance(x, str)]
+        path = f"blocks[{index}]"
         if block.kind == ROOM_LIGHT_KIND:
             if (why := _room_routines_ready(rr)) is not None:
-                errors.append(FieldError(f"blocks[{index}]", why))
+                if _room_routines_down(rr) or (same_kind and old.settings == block.settings):
+                    warnings.append(FieldError(path, f"{why}: saved without checking its "
+                                                     "lights; it shows once Room Routines "
+                                                     "answers"))
+                else:
+                    errors.append(FieldError(path, why))
                 continue
             holdable = rr.holdable()
-            if missing := [x for x in lights if x not in holdable]:
-                errors.append(FieldError(
-                    f"blocks[{index}].lights",
-                    f"Room Routines can't hold {', '.join(missing)}: pick lights in a Room "
-                    "Routines room (not one that only powers a room's lights)"))
+            report(f"{path}.lights", [x for x in lights if x not in holdable], old_lights,
+                   lambda xs: f"Room Routines can't hold {', '.join(xs)}: pick lights in a "
+                              "Room Routines room (not one that only powers a room's lights)")
         elif block.kind == LIGHT_KIND:
-            if guarded := [x for x in lights if x in room_lights]:
-                errors.append(FieldError(
-                    f"blocks[{index}].lights",
-                    f"A Room Routines room controls {', '.join(guarded)}: use a Room Routines "
-                    "light block for it"))
-    return errors
+            report(f"{path}.lights", [x for x in lights if x in room_lights], old_lights,
+                   lambda xs: f"A Room Routines room controls {', '.join(xs)}: use a Room "
+                              "Routines light block for it")
+    return errors, warnings
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/catalogue"})
@@ -499,7 +539,8 @@ def _refused(connection: websocket_api.ActiveConnection, msg: dict[str, Any],
 async def ws_save_alert(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
                         msg: dict[str, Any]) -> None:
     """Add an alert (no ``id``: one is made from its name; added last, in log only) or replace
-    one. Answers ``{"ok": true, "alert": ...}`` with the alert as stored."""
+    one. Answers ``{"ok": true, "alert": ..., "warnings": [...]}`` with the alert as stored
+    (warnings: room lights the alert already had that can't be shown that way)."""
     try:
         entry = _need_entry(hass)
         house = _need_house(entry)
@@ -516,13 +557,17 @@ async def ws_save_alert(hass: HomeAssistant, connection: websocket_api.ActiveCon
         _refused(connection, msg, _Refused("unknown_alert", "That alert no longer exists"))
         return
     raw["blocks"] = _with_block_ids(raw.get("blocks") or [], _block_ids(house))
+    stored = house.alert(alert_id) if alert_id else None
     alert, errors = cat.parse_alert(raw)
+    warnings: list[FieldError] = []
     if not errors:
         # Home Assistant's own validation (core only checks the shape).
         errors = await async_alert_condition_errors(hass, cat, alert)
         errors += await async_action_errors(hass, cat, alert.blocks)
         # Room lights go through Room Routines, never through a Light block.
-        errors += _room_light_errors(alert, await _async_room_routines(hass, entry))
+        room_errors, warnings = _room_light_problems(
+            alert, await _async_room_routines(hass, entry), stored)
+        errors += room_errors
     if errors:
         _invalid(connection, msg, errors)
         return
@@ -540,7 +585,8 @@ async def ws_save_alert(hass: HomeAssistant, connection: websocket_api.ActiveCon
     else:
         alerts = (*house.alerts, alert)
     _save(hass, entry, replace(house, alerts=alerts))
-    connection.send_result(msg["id"], {"ok": True, "alert": alert.to_dict()})
+    connection.send_result(msg["id"], {"ok": True, "alert": alert.to_dict(),
+                                       "warnings": [w.to_dict() for w in warnings]})
 
 
 @websocket_api.websocket_command({

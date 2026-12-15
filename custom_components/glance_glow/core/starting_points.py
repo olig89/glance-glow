@@ -88,7 +88,7 @@ STARTING_POINTS: tuple[StartingPoint, ...] = (
         id="appliance_finished_room_light",
         title="Appliance finished on a room light",
         description="As Appliance finished, shown on a room's light through Room Routines "
-                    "(0.18.0 or later), which holds it like one of its own Informs and hands "
+                    "(0.18.1 or later), which holds it like one of its own Informs and hands "
                     "it back when the alert is acknowledged or clears.",
         name="Washing machine",
         looks={"needs_you": {"color": [0, 200, 80], "brightness": 80, "attention": "flash"}},
@@ -100,7 +100,7 @@ STARTING_POINTS: tuple[StartingPoint, ...] = (
                     _state("switch.appliance_power", "off")]}],
                 "state": "needs_you", "reason": "Finished"}},
             {"kind": "acknowledge", "settings": {}},
-            {"kind": "room_routines_light", "settings": {"lights": ["light.room_light"]}},
+            {"kind": "room_routines_light", "settings": {"lights": ["light.example_shelf"]}},
         ),
     ),
     StartingPoint(
