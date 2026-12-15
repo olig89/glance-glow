@@ -34,6 +34,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import time, timedelta
 from typing import Any
 
 ENTITY = "entity"
@@ -254,6 +255,12 @@ def normalise_time(raw: Any) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
+def parse_time(value: str) -> time:
+    """A stored time (``"HH:MM:SS"``, or anything ``normalise_time`` accepts) as a ``time``."""
+    hours, minutes, seconds = (int(p) for p in normalise_time(value).split(":"))
+    return time(hours, minutes, seconds)
+
+
 _DURATION_KEYS = ("days", "hours", "minutes", "seconds", "milliseconds")
 
 
@@ -261,6 +268,13 @@ def duration_seconds(value: Mapping[str, Any]) -> float:
     return (value.get("days", 0) * 86400 + value.get("hours", 0) * 3600
             + value.get("minutes", 0) * 60 + value.get("seconds", 0)
             + value.get("milliseconds", 0) / 1000)
+
+
+def to_timedelta(value: Any) -> timedelta:
+    """A stored duration (or anything ``normalise_duration`` accepts) as a ``timedelta``."""
+    if isinstance(value, Mapping):
+        return timedelta(seconds=duration_seconds(value))
+    return timedelta(seconds=duration_seconds(normalise_duration(value)))
 
 
 def normalise_duration(raw: Any) -> dict[str, int]:

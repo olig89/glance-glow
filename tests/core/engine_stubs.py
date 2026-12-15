@@ -199,6 +199,36 @@ class StubTicker(BlockKind):
         return ctx.now + timedelta(minutes=int(self.settings.get("minutes", 10)))
 
 
+class StubChatty(BlockKind):
+    """An input that proposes nothing but leaves notes (incl. its calendar status) and an effect."""
+
+    kind = "stub_chatty"
+    stages = frozenset({Stage.INPUT})
+
+    def propose(self, ctx: EvalContext) -> Proposed:
+        notes = ("no kind matched: Glass",)
+        if ctx.calendar_status():
+            notes += (f"calendar: {ctx.calendar_status()}",)
+        return Proposed(None, ctx.slice, notes=notes,
+                        effects=(RunAction(actions=({"action": "script.chatty"},)),))
+
+
+class StubShownTimer(BlockKind):
+    """Wants a run five minutes after the shown state's since (what Timeout needs)."""
+
+    kind = "stub_shown_timer"
+    stages = frozenset({Stage.INPUT})
+
+    def propose(self, ctx: EvalContext) -> Proposed:
+        assert ctx.shown is None  # only set for render and next_run
+        return Proposed(None, ctx.slice)
+
+    def next_run(self, ctx: EvalContext):
+        if ctx.shown is None or not ctx.shown.visible:
+            return None
+        return ctx.shown.since + timedelta(minutes=5)
+
+
 ENGINE_KINDS = (StubInput, StubAcknowledge, StubLight, StubLatch, StubCalendarInput, StubNight,
                 StubTrace, StubExplode, StubBrokenInput, StubBrokenOutput, StubBrokenReaction,
-                StubRunAction, StubTicker)
+                StubRunAction, StubTicker, StubChatty, StubShownTimer)

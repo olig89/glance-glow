@@ -51,10 +51,12 @@ def answer(block_id: str, path: str, conditions, value: bool | None) -> dict[str
 
 
 def run(house: House, runtime: RuntimeState | None = None, now: datetime = T0, *,
-        conditions=None, calendars=None, press: Press | None = None, restart: bool = False):
+        conditions=None, calendars=None, press: Press | None = None, restart: bool = False,
+        tests=None, calendar_status=None):
     return ENGINE.evaluate(house, EngineInput(
         now=now, tz=TZ, runtime=runtime or live(house), conditions=conditions or {},
-        calendars=calendars or {}, press=press, restart=restart))
+        calendars=calendars or {}, press=press, restart=restart, tests=tests or {},
+        calendar_status=calendar_status or {}))
 
 
 def live(house: House) -> RuntimeState:
@@ -239,8 +241,10 @@ def test_a_failing_modifier_holds_the_previous_shown() -> None:
     result = held.alerts["a"]
     assert result.shown.state is AlertState.RUNNING and result.shown.visible
     assert result.shown.since == first.alerts["a"].shown.since
-    assert "stub_explode (boom) failed in modifier: RuntimeError: boom" in result.shown.reason
-    assert [e.block_id for e in result.errors] == ["boom"]
+    assert result.shown.reason == first.alerts["a"].shown.reason  # errors never in the reason
+    assert result.held is True
+    assert [e.describe() for e in result.errors] == [
+        "stub_explode (boom) failed in modifier: RuntimeError: boom"]
     assert held.decisions["light"]["light.indicator_1"].looks is not None
     assert held.runtime.alert("a").blocks["boom"] == {"calls": 1}  # slices not advanced
     assert any(isinstance(e, Log) and e.level == "error" for e in held.effects)
@@ -415,7 +419,7 @@ def test_needs_and_next_run() -> None:
     )
     needs = ENGINE.needs(house)
     assert sorted((n.block_id, n.path) for n in needs.conditions) == [
-        ("in", "when"), ("night", "when"), ("night", "when")]
+        ("in", "when"), ("night", "when")]  # the house block is one condition for both alerts
     result = run(house)
     assert result.alerts["a"].next_run == T0 + timedelta(minutes=7)
     assert result.next_run == T0 + timedelta(minutes=3)

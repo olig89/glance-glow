@@ -33,7 +33,7 @@ Other class attributes, when they apply:
 | Attribute | For |
 |---|---|
 | `scope` | modifiers: `Scope.PROPOSAL` (before the pick, per proposal) or `Scope.ALERT` (after) |
-| `provides_gestures` | reactions: the gestures it reacts to (`press`, `long_press`, `acknowledge`, `snooze`); the HA layer builds buttons and actions from these |
+| `provides_gestures` | reactions: the gestures it reacts to (`press`, `long_press`, `acknowledge`, `snooze`); the HA layer builds buttons and actions from these (`Catalogue.alert_gestures`). **Acknowledge and Snooze always react to `acknowledge` / `snooze`** (the acknowledge button and the actions send those) in addition to the physical gestures configured on them, so list both kinds of gesture |
 | `house` | may also be a house block (used by every alert without one of its kind) |
 | `runs_last` | whole-alert modifiers that must see everything else's result (Night) |
 | `output_kind` | outputs: which arbitration its claims go to (`light`) |
@@ -60,14 +60,23 @@ per alert under the block's id); read the current one from `ctx.slice`.
 
 | Stage | Hook | Returns |
 |---|---|---|
-| input | `propose(ctx)` | `Proposed(proposal or None, slice)` |
+| input | `propose(ctx)` | `Proposed(proposal or None, slice, notes, effects)` |
 | input | `consume(ctx, proposal)` (optional) | the slice after an acknowledge reached this input |
-| modifier (proposal) | `modify(ctx, proposal)` | `Modified(proposal, changed, or None to hide, slice)` |
-| modifier (alert) | `modify(ctx, shown)` | `Modified(shown, slice)` |
+| modifier (proposal) | `modify(ctx, proposal)` | `Modified(proposal, changed, or None to hide, slice, notes, effects)` |
+| modifier (alert) | `modify(ctx, shown)` | `Modified(shown, slice, notes, effects)` |
 | reaction | `react(ctx, gesture)` | `ReactResult(slice, effects, handled, consume)` |
 | output | `render(ctx, shown)` | claims (`self.claim(ctx, target, looks)`) |
 | any | `next_run(ctx)` | when the engine must run again, or None |
 | any | `needs()` | conditions and calendars to fetch (from settings only) |
+
+`notes` are short diagnostics ("no kind matched: Glass"): the engine collects them into
+`AlertResult.notes` and logs them. `effects` are carried out like a reaction's (dry runs unless the
+alert is live).
+
+Context worth knowing: `ctx.shown` is what the alert shows now (set for `render` and `next_run`
+only: a Timeout needs the current `since`); `ctx.previous` is what it showed last time;
+`ctx.calendar_status()` says why this block's calendar events may be stale (None when fresh);
+`ctx.restart` is True on the first evaluation after a start.
 
 Rules the engine relies on:
 - A `Proposal`'s `key` names the occurrence. Acknowledging hides it until the key changes; keep
@@ -77,9 +86,26 @@ Rules the engine relies on:
 - `ctx.previous` is what the alert showed last time: reactions decide with it (the state at press
   time).
 - A reaction that wants the shown input told (Acknowledge) returns `consume=True`.
+- A per-proposal modifier is called once per proposal, so **not at all when nothing is
+  proposed**: prune its slice (an acknowledged set) on the next call.
+- In `log_only` a press changes nothing: the engine reports what would have happened.
+- Never put errors in a `Shown`'s reason (it is a sensor attribute and on the shelf everyone
+  sees); raise, and the engine reports it in `AlertResult.errors`.
 - Raising is allowed but costs: a failed input proposes nothing, a failed modifier holds the
-  alert's previous look, a failed reaction does nothing, a failed output is skipped. The error is
-  logged and named in the alert's reason.
+  alert's previous `Shown` for up to an hour (then the alert runs without it), a failed reaction
+  does nothing, a failed output is skipped. Stored settings that no longer validate skip the
+  block (a modifier's value passes through). Each is logged and listed in `AlertResult.errors`.
+
+### Outputs and their drivers
+
+An output's claims go to its kind's `arbitrate(claims, lit, restart)` (default:
+`first_live_claim_wins`). `lit` is `RuntimeState.lit[output_kind]`: **the driver (HA layer)
+writes it back with `RuntimeState.with_lit` after its sends succeed.** Arbitration turns off every
+lit target no live alert claims (an alert that left live, went off or was deleted); on the first
+evaluation after a start (`EngineResult.restart`) it turns off only lit targets and leaves unlit
+ones alone. A Test override's claims (`test=True`, priority -1) win their targets in any mode.
+Outputs always emit their flash token; after a restart the driver primes its cache from the first
+decisions without flashing.
 
 ### 4. Test it
 

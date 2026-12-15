@@ -11,7 +11,8 @@ Hooks per stage (a kind implements those of its ``stages``):
 - input: ``propose(ctx) -> Proposed``; optional ``consume(ctx, proposal) -> slice`` (an
   acknowledge reached this input: a latch clears itself, a calendar remembers the occurrence).
 - modifier, scope ``proposal`` (before the pick): ``modify(ctx, proposal) -> Modified`` whose
-  value is the proposal, changed, or None to hide it.
+  value is the proposal, changed, or None to hide it. Called once per proposal, so not at all
+  when nothing is proposed: prune your slice on the next call.
 - modifier, scope ``alert`` (after the pick): ``modify(ctx, shown) -> Modified`` whose value is a
   ``Shown``.
 - reaction: ``react(ctx, gesture) -> ReactResult``.
@@ -22,14 +23,14 @@ Hooks per stage (a kind implements those of its ``stages``):
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, tzinfo
+from datetime import date, datetime, time, timedelta, tzinfo
 from enum import StrEnum
 from typing import Any, ClassVar
 
 from ..arbitration import Decision, first_live_claim_wins
-from ..clock import local_datetime
+from ..clock import local_datetime, start_of_day
 from ..model import (
     UNKNOWN,
     Alert,
@@ -38,6 +39,7 @@ from ..model import (
     Claim,
     Claims,
     ConditionAnswer,
+    Effect,
     LookSet,
     Mode,
     Press,
@@ -85,11 +87,17 @@ class ConditionNeed:
 
 @dataclass(frozen=True)
 class CalendarNeed:
-    """Events of ``entity_id`` from the start of today to the end of today + ``days_ahead``."""
+    """Events of ``entity_id`` in the half-open window
+    ``[start_of(today), start_of(today + days_ahead + 1))`` (local days; ``days_ahead`` is the
+    block's largest "days before"). ``window`` computes it, DST-safe."""
 
     block_id: str
     entity_id: str
     days_ahead: int
+
+    def window(self, today: date, tz: tzinfo) -> tuple[datetime, datetime]:
+        return (start_of_day(today, tz),
+                start_of_day(today + timedelta(days=self.days_ahead + 1), tz))
 
 
 @dataclass(frozen=True)
@@ -103,14 +111,21 @@ class Needs:
 
 @dataclass(frozen=True)
 class Proposed:
+    """An input's answer. ``notes`` go to diagnostics and the log ("no kind matched: ...");
+    ``effects`` are carried out like a reaction's (dry runs unless live)."""
+
     proposal: Proposal | None
     slice: Slice
+    notes: tuple[str, ...] = ()
+    effects: tuple[Effect, ...] = ()
 
 
 @dataclass(frozen=True)
 class Modified:
     value: Any  # Proposal | None for scope proposal; Shown for scope alert
     slice: Slice
+    notes: tuple[str, ...] = ()
+    effects: tuple[Effect, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -118,8 +133,10 @@ class EvalContext:
     """Everything a hook may read. ``slice`` is this block's own runtime slice (for this alert).
 
     ``previous`` is what the alert showed after the last evaluation (the state at press time for a
-    reaction). ``restart`` is True on the first evaluation after Home Assistant started: catch-up
-    rules apply and nothing flashes. ``priority`` is the alert's place in the house list.
+    reaction). ``shown`` is what it shows now: set for ``render`` and ``next_run`` (None in the
+    other hooks). ``restart`` is True on the first evaluation after Home Assistant started:
+    catch-up rules apply and nothing flashes. ``priority`` is the alert's place in the house list
+    (-1 for a Test override's render).
     """
 
     now: datetime
@@ -136,6 +153,8 @@ class EvalContext:
     default_snooze_minutes: int = 60
     conditions: Mapping[str, ConditionAnswer] = field(default_factory=dict)
     calendars: Mapping[str, tuple[CalendarEvent, ...]] = field(default_factory=dict)
+    calendar_statuses: Mapping[str, str] = field(default_factory=dict)
+    shown: Shown | None = None
 
     def condition(self, path: str) -> ConditionAnswer:
         """This block's answer for the condition field at ``path`` (unknown until evaluated)."""
@@ -147,6 +166,11 @@ class EvalContext:
     def events(self) -> tuple[CalendarEvent, ...]:
         """This block's calendar events (as fetched for its ``CalendarNeed``)."""
         return self.calendars.get(self.block_id, ())
+
+    def calendar_status(self) -> str | None:
+        """Why this block's events may be stale (a failed fetch, an unavailable calendar: the
+        last good events are kept), or None when they're fresh."""
+        return self.calendar_statuses.get(self.block_id)
 
     def local(self, day: date, at: time) -> datetime:
         return local_datetime(day, at, self.tz)
@@ -180,6 +204,9 @@ class BlockKind:
     def __init__(self, block_id: str, settings: Mapping[str, Any]) -> None:
         self.id = block_id
         self.settings = settings
+        # Set by Catalogue.build when stored settings no longer validate (a removed option):
+        # the engine then skips the block and reports these errors on every evaluation.
+        self.errors: tuple[FieldError, ...] = ()
 
     # --- settings ------------------------------------------------------------------------------
 
@@ -253,9 +280,17 @@ class BlockKind:
         return {}
 
     @classmethod
-    def arbitrate(cls, claims: Iterable[Claim]) -> Decision:
-        """Outputs: decide each target among every alert's claims of this ``output_kind``."""
-        return first_live_claim_wins(claims)
+    def arbitrate(cls, claims: Iterable[Claim], lit: Collection[str] = (),
+                  restart: bool = False) -> Decision:
+        """Outputs: decide each target among every alert's claims of this ``output_kind``.
+
+        ``lit`` is ``RuntimeState.lit[output_kind]``: the targets the driver has lit. The driver
+        (HA layer) writes it back with ``RuntimeState.with_lit`` after its sends succeed, so a
+        target whose alert left live or was deleted is turned off, and at start-up only those are.
+        Flash tokens: outputs always emit theirs; after a restart the driver primes its cache from
+        the first decisions (``EngineResult.restart``) without flashing.
+        """
+        return first_live_claim_wins(claims, lit, restart)
 
     def claim(self, ctx: EvalContext, target: str, looks: LookSet | None,
               flash_token: str | None = None) -> Claim:
