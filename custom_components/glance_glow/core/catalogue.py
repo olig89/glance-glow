@@ -20,7 +20,7 @@ from typing import Any
 from .arbitration import first_live_claim_wins
 from .blocks.base import STAGE_ORDER, BlockKind, Stage, UnknownBlock
 from .model import DEFAULT_SNOOZE_MINUTES, Alert, AlertState, BlockConfig, House
-from .schema import FieldError, iter_conditions, normalise_look, to_ha_form
+from .schema import FieldError, iter_actions, iter_conditions, normalise_look, to_ha_form
 
 MIN_SNOOZE_MINUTES = 1
 MAX_SNOOZE_MINUTES = 24 * 60
@@ -100,6 +100,18 @@ class Catalogue:
                 continue
             for path, conditions in iter_conditions(kind.schema, config.settings):
                 yield f"blocks[{index}].{path}", conditions
+
+    def iter_action_paths(self, blocks: Iterable[BlockConfig], prefix: str = "blocks") \
+            -> Iterator[tuple[str, str, list[dict[str, Any]]]]:
+        """Every action field of these blocks as (``blocks[i].<path>``, block id, actions), so
+        the HA layer can validate them at save (errors on the page's field paths) and keep one
+        script per configured action list."""
+        for index, config in enumerate(blocks):
+            kind = self._kinds.get(config.kind)
+            if kind is None:
+                continue
+            for path, actions in iter_actions(kind.schema, config.settings):
+                yield f"{prefix}[{index}].{path}", config.id, actions
 
     def parse_block(self, data: Mapping[str, Any], path: str = "") \
             -> tuple[BlockConfig, list[FieldError]]:

@@ -91,13 +91,39 @@ from .core.model import (
 )
 from .core.state import RuntimeState
 from .drivers import OutputDriver, driver_classes
-from .effects import ActionRunner, describe_actions
+from .effects import ActionRunner, configured_action_keys, describe_actions
 
 _LOGGER = logging.getLogger(__package__)
 
 Listener = Callable[[frozenset[str]], None]
 
 BLOCK_ERROR_LINE = "A block has a problem; details on the Glance Glow page"
+
+# Raw event types of common buttons → gestures, besides the exact gesture names. For each gesture
+# the first type in its list that the event entity offers (its ``event_types``) counts, and only
+# that one: a button that sends ``initial_press`` and then ``short_release`` for one press is one
+# press, and a long press that also sends ``repeat`` and ``long_release`` is one long press.
+# An entity without ``event_types`` counts the exact names and the release events.
+GESTURE_EVENT_TYPES: dict[str, tuple[str, ...]] = {
+    "press": ("press", "short_release", "initial_press"),
+    "long_press": ("long_press", "long_release", "repeat"),
+}
+_ONCE_PER_GESTURE = frozenset({"press", "short_release", "long_press", "long_release"})
+
+
+def gesture_for(event_type: Any, event_types: Any) -> str | None:
+    """The gesture a button's event type means (see ``GESTURE_EVENT_TYPES``), or None."""
+    if not isinstance(event_type, str):
+        return None
+    offered = {str(t) for t in event_types} if isinstance(event_types, (list, tuple)) else None
+    for gesture, types in GESTURE_EVENT_TYPES.items():
+        if event_type not in types:
+            continue
+        if offered is None:
+            return gesture if event_type in _ONCE_PER_GESTURE else None
+        chosen = next((t for t in types if t in offered), None)
+        return gesture if chosen == event_type else None
+    return event_type  # any other gesture a block may offer, by its exact name
 
 
 def now() -> datetime:
@@ -328,9 +354,7 @@ class GlanceGlowRuntime:
                 return
             self.house = house_from_options(options)
             self._prune_runtime()
-            await self.actions.async_prune(
-                {b.id for a in self.house.alerts for b in a.blocks}
-                | {b.id for b in self.house.house_blocks})
+            await self.actions.async_prune(configured_action_keys(self.catalogue, self.house))
             await self._async_update_adapters()
             self._subscribe_buttons()
             self._rename_devices()
@@ -369,16 +393,18 @@ class GlanceGlowRuntime:
     def _button_changed(self, event: Event[EventStateChangedData]) -> None:
         """A press is a state change to a new timestamp from a known previous state: not a
         restore (no previous state), a reconnect (from unavailable) or an attributes-only
-        change. The gesture is the new state's ``event_type``; gestures no block offers are
+        change. The gesture is the new state's ``event_type``, mapped by ``gesture_for`` (common
+        raw types such as ``short_release`` mean ``press``); gestures no block offers are
         ignored."""
         old, new = event.data["old_state"], event.data["new_state"]
         if new is None or new.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return
         if old is None or old.state == STATE_UNAVAILABLE or old.state == new.state:
             return
-        gesture = new.attributes.get("event_type")
-        if not isinstance(gesture, str) or gesture not in self.catalogue.gestures():
-            _LOGGER.debug("%s: ignoring event type %r", event.data["entity_id"], gesture)
+        raw = new.attributes.get("event_type")
+        gesture = gesture_for(raw, new.attributes.get("event_types"))
+        if gesture is None or gesture not in self.catalogue.gestures():
+            _LOGGER.debug("%s: ignoring event type %r", event.data["entity_id"], raw)
             return
         for alert_id in self._buttons.get(event.data["entity_id"], ()):
             self.entry.async_create_task(

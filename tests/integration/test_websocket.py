@@ -426,3 +426,34 @@ async def test_history_without_the_logbook(hass: HomeAssistant, entry, hass_ws_c
     client = await hass_ws_client(hass)
     response = await _call(client, type=f"{DOMAIN}/history", alert_id="washer_abc123")
     assert response["error"]["code"] == "not_available"
+
+
+async def test_actions_are_validated_by_home_assistant_at_save(
+        hass: HomeAssistant, entry, hass_ws_client) -> None:
+    from custom_components.glance_glow.core.blocks.run_action import RunAnAction
+
+    hass.data[CATALOGUE_KEY] = Catalogue((*STUB_KINDS, EffectLight, RunAnAction))
+    client = await hass_ws_client(hass)
+    bad = {**ALERT, "blocks": [*ALERT["blocks"], {"id": "run_1", "kind": "run_action",
+                                                  "settings": {"action": [{"delay": "soon"}]}}]}
+    result = await _ok(client, type=f"{DOMAIN}/save_alert", alert=bad)
+    assert result["ok"] is False
+    assert [e["path"] for e in result["errors"]] == ["blocks[3].action"]
+    good = {**ALERT, "blocks": [*ALERT["blocks"], {"id": "run_1", "kind": "run_action",
+                                                   "settings": {"action": [{"delay": 5}]}}]}
+    assert (await _ok(client, type=f"{DOMAIN}/save_alert", alert=good))["ok"] is True
+    # A template in a key is refused too (static values only in v0.1).
+    keyed = {**ALERT, "blocks": [*ALERT["blocks"], {"id": "run_1", "kind": "run_action",
+             "settings": {"action": [{"action": "notify.notify",
+                                      "data": {"{{ 'message' }}": "hi"}}]}}]}
+    result = await _ok(client, type=f"{DOMAIN}/save_alert", alert=keyed)
+    assert result["ok"] is False and result["errors"][0]["path"] == "blocks[3].action"
+
+
+async def test_not_available_says_glance_glow_is_not_running(
+        hass: HomeAssistant, entry, hass_ws_client) -> None:
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    client = await hass_ws_client(hass)
+    response = await _call(client, type=f"{DOMAIN}/set_mode", alert_id="washer_abc123", mode="live")
+    assert response["error"] == {"code": "not_available", "message": "Glance Glow isn't running"}

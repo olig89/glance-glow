@@ -404,19 +404,33 @@ def _copy(value: Any) -> Any:
 # --- conditions inside settings -----------------------------------------------------------------
 
 
-def iter_conditions(schema: Schema, settings: Mapping[str, Any], base: str = "") \
-        -> Iterator[tuple[str, list[dict[str, Any]]]]:
-    """Every condition field in ``settings`` as (path, condition list), walking into lists of
-    objects, so ``core`` can say what it needs without seeing Home Assistant."""
+def iter_fields(schema: Schema, settings: Mapping[str, Any], field_type: str, base: str = "") \
+        -> Iterator[tuple[str, Any]]:
+    """Every set field of ``field_type`` in ``settings`` as (path, value), walking into lists of
+    objects (``kinds[1].look``)."""
     for fld in schema:
         value = settings.get(fld.name)
         path = path_join(base, fld.name)
-        if fld.type == CONDITION and value:
+        if fld.type == field_type and value:
             yield path, value
         elif fld.type == OBJECTS and isinstance(value, list):
             for index, item in enumerate(value):
                 if isinstance(item, Mapping):
-                    yield from iter_conditions(fld.fields, item, f"{path}[{index}]")
+                    yield from iter_fields(fld.fields, item, field_type, f"{path}[{index}]")
+
+
+def iter_conditions(schema: Schema, settings: Mapping[str, Any], base: str = "") \
+        -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    """Every condition field in ``settings`` as (path, condition list), walking into lists of
+    objects, so ``core`` can say what it needs without seeing Home Assistant."""
+    yield from iter_fields(schema, settings, CONDITION, base)
+
+
+def iter_actions(schema: Schema, settings: Mapping[str, Any], base: str = "") \
+        -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    """Every action field in ``settings`` as (path, action list), for the HA layer's own
+    validation at save and its script cache."""
+    yield from iter_fields(schema, settings, ACTION, base)
 
 
 def condition_id(block_id: str, path: str, conditions: Any) -> str:

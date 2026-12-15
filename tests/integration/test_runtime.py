@@ -430,3 +430,19 @@ async def test_options_are_applied_under_the_lock(hass: HomeAssistant, monkeypat
     await hass.async_block_till_done()
     assert seen == [True]
     assert runtime.house.alert("b").name == "renamed"
+
+
+async def test_scripts_are_pruned_by_action_key(hass: HomeAssistant) -> None:
+    from custom_components.glance_glow.effects import ActionRunner, action_key
+
+    async_mock_service(hass, "test", "one")
+    async_mock_service(hass, "test", "two")
+    runner = ActionRunner(hass)
+    one, two = [{"action": "test.one"}], [{"action": "test.two"}]
+    await runner.async_run("run", one, "a")
+    await runner.async_run("run", two, "a")
+    assert set(runner._scripts) == {action_key("run", one), action_key("run", two)}
+    await runner.async_prune({action_key("run", two)})  # the block's action was edited
+    assert set(runner._scripts) == {action_key("run", two)}
+    await runner.async_stop()
+    assert runner._scripts == {}
