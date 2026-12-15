@@ -108,8 +108,8 @@ The test for what belongs here: *does it need to be acknowledged, remembered or 
 Per alert:
 
 - `sensor.<alert>`: an enum of its state; attributes: colour, since, reason;
-- `button.<alert>_done`: acknowledge;
-- the alert's mode (off / log only / live).
+- `button.<alert>_acknowledge`: acknowledge;
+- `select.<alert>_mode`: off / log only / live (kept in runtime state; changing it never reloads).
 
 Actions: `glance_glow.press` (alert, gesture), `glance_glow.acknowledge`, `glance_glow.snooze`.
 
