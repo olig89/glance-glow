@@ -12,12 +12,13 @@ default snooze). Saving writes the options and sends ``SIGNAL_UPDATE``; the runt
 doesn't validate answers ``{"ok": false, "errors": [{"path", "message"}]}`` and writes nothing.
 
 What only the running house knows (each alert's state and mode, Test, the runtime's block
-errors) comes from the runtime (GG-07a, GG-08). Until those exist, the snapshot says
-``"running": false`` and ``set_mode`` / ``test`` answer ``not_available``.
+errors) comes from the runtime (``entry.runtime_data``). While the entry isn't loaded, the
+snapshot says ``"running": false`` and ``set_mode`` / ``test`` answer ``not_available``.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 from typing import Any
@@ -25,14 +26,15 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, SIGNAL_UPDATE, VERSION
+from .adapters.conditions import async_alert_condition_errors, async_validation_error
+from .const import DOMAIN, EVENT_LOGBOOK, SIGNAL_UPDATE, VERSION
 from .core.blocks.base import Stage, UnknownBlock
 from .core.catalogue import MAX_SNOOZE_MINUTES, MIN_SNOOZE_MINUTES, Catalogue, default_catalogue
 from .core.model import (
@@ -43,18 +45,20 @@ from .core.model import (
     AlertState,
     BlockConfig,
     House,
+    Look,
+    LookSet,
     Mode,
     Shown,
     new_id,
 )
-from .core.schema import ENTITY, OBJECTS, FieldError, Schema, normalise_look
-from .core.state import RuntimeState
+from .core.schema import ENTITY, OBJECTS, FieldError, Schema, iter_conditions, normalise_look
+from .core.starting_points import starting_points
+from .runtime import GlanceGlowRuntime
 
 CATALOGUE_KEY = f"{DOMAIN}_catalogue"
 UPDATE_DELAY = 0.5  # seconds: changes within this are sent as one snapshot
 HISTORY_DEFAULT_HOURS = 24
 HISTORY_MAX_HOURS = 24 * 7
-TEST_SECONDS = 10
 
 
 def async_register_websocket(hass: HomeAssistant) -> None:
@@ -95,10 +99,12 @@ def _house(entry: ConfigEntry) -> House:
     return House.from_dict(entry.options)
 
 
-def _runtime_state(hass: HomeAssistant, entry: ConfigEntry) -> RuntimeState | None:
-    """What the running house holds (each alert's mode, state, shown). None until the runtime
-    (GG-07a) exists."""
-    return None
+def _runtime(entry: ConfigEntry) -> GlanceGlowRuntime | None:
+    """The running house, while the entry is loaded."""
+    if entry.state is not ConfigEntryState.LOADED:
+        return None
+    runtime = getattr(entry, "runtime_data", None)
+    return runtime if isinstance(runtime, GlanceGlowRuntime) else None
 
 
 class _Refused(Exception):
@@ -152,26 +158,32 @@ def _block_status(cat: Catalogue, blocks: Iterable[BlockConfig]) -> dict[str, An
     return out
 
 
-def _alert_snapshot(cat: Catalogue, house: House, alert: Alert, live: RuntimeState | None,
-                    admin: bool) -> dict[str, Any]:
-    runtime = live.alert(alert.id) if live is not None else None
-    shown = runtime.shown if runtime is not None else None
+def _alert_snapshot(cat: Catalogue, house: House, alert: Alert,
+                    runtime: GlanceGlowRuntime | None, admin: bool) -> dict[str, Any]:
+    view = runtime.view(alert.id) if runtime is not None else None
+    shown = view.shown if view is not None else None
+    mode = view.mode if view is not None else (
+        runtime.state.alert(alert.id).mode if runtime is not None else None)
     out: dict[str, Any] = {
         "id": alert.id,
         "name": alert.name,
-        "state": runtime.state.value if runtime is not None else None,
-        "since": _iso(runtime.since) if runtime is not None else None,
+        "state": shown.state.value if shown else None,
+        "since": _iso(shown.since) if shown else None,
         "visible": bool(shown and shown.visible),
         "looks": _looks(shown),
         "period": shown.looks.period if shown and shown.looks else None,
         "reason": shown.reason if shown else "",
         "holds": [{"kind": h.kind, "until": _iso(h.until)} for h in shown.holds] if shown else [],
-        "mode": runtime.mode.value if runtime is not None else None,
+        "mode": mode.value if mode is not None else None,
     }
     if admin:
         out["config"] = alert.to_dict()
         out["blocks"] = _block_status(cat, alert.blocks)
         out["gestures"] = sorted(cat.alert_gestures(alert, house))
+        out["errors"] = list(view.errors) if view else []
+        out["notes"] = list(view.notes) if view else []
+        out["last_action_error"] = view.last_action_error if view else None
+        out["held"] = bool(view and view.held)
     return out
 
 
@@ -187,12 +199,12 @@ def snapshot(hass: HomeAssistant, admin: bool) -> dict[str, Any]:
         return {**base, "set_up": True, "alerts": [],
                 "error": f"The stored settings can't be read: {err}" if admin else "unreadable"}
     cat = catalogue(hass)
-    live = _runtime_state(hass, entry)
+    runtime = _runtime(entry)
     out = {
         **base,
         "set_up": True,
-        "running": live is not None,
-        "alerts": [_alert_snapshot(cat, house, alert, live, admin) for alert in house.alerts],
+        "running": runtime is not None,
+        "alerts": [_alert_snapshot(cat, house, alert, runtime, admin) for alert in house.alerts],
     }
     if admin:
         out["house"] = {
@@ -256,8 +268,8 @@ def ws_catalogue(hass: HomeAssistant, connection: websocket_api.ActiveConnection
         "default_looks": {state.value: look.to_dict() for state, look in DEFAULT_LOOKS.items()},
         "default_snooze_minutes": DEFAULT_SNOOZE_MINUTES,
         "snooze_minutes": [MIN_SNOOZE_MINUTES, MAX_SNOOZE_MINUTES],
-        # Ready-made stacks (GG-06b, core/starting_points.py): listed once they exist.
-        "starting_points": [],
+        # Ready-made stacks for a new alert (blocks without ids: save_alert gives them ids).
+        "starting_points": starting_points(),
     })
 
 
@@ -331,11 +343,18 @@ def _block_ids(house: House) -> set[str]:
         {b.id for b in house.house_blocks}
 
 
-async def _condition_errors(hass: HomeAssistant, cat: Catalogue,
-                            blocks: Iterable[BlockConfig], prefix: str) -> list[FieldError]:
-    """Home Assistant's own validation of every condition field (GG-07b's adapter). Until that
-    adapter lands, only ``core``'s shape checks (a list of conditions, no ``trigger``) run."""
-    return []
+async def _house_block_condition_errors(hass: HomeAssistant, cat: Catalogue,
+                                        blocks: Iterable[BlockConfig]) -> list[FieldError]:
+    """Home Assistant's own validation of the house blocks' condition fields."""
+    errors: list[FieldError] = []
+    for index, block in enumerate(blocks):
+        kind = cat.get(block.kind)
+        if kind is None:
+            continue
+        for path, conditions in iter_conditions(kind.schema, block.settings):
+            if (message := await async_validation_error(hass, conditions)) is not None:
+                errors.append(FieldError(f"house_blocks[{index}].{path}", message))
+    return errors
 
 
 def _save(hass: HomeAssistant, entry: ConfigEntry, house: House) -> None:
@@ -381,7 +400,8 @@ async def ws_save_alert(hass: HomeAssistant, connection: websocket_api.ActiveCon
     raw["blocks"] = _with_block_ids(raw.get("blocks") or [], _block_ids(house))
     alert, errors = cat.parse_alert(raw)
     if not errors:
-        errors = await _condition_errors(hass, cat, alert.blocks, "blocks")
+        # Home Assistant's own validation (core only checks the shape).
+        errors = await async_alert_condition_errors(hass, cat, alert)
     if errors:
         _invalid(connection, msg, errors)
         return
@@ -485,7 +505,7 @@ async def ws_save_house(hass: HomeAssistant, connection: websocket_api.ActiveCon
         errors.append(FieldError("default_snooze_minutes",
                                  f"must be {MIN_SNOOZE_MINUTES}-{MAX_SNOOZE_MINUTES} minutes"))
     if not errors:
-        errors = await _condition_errors(hass, cat, blocks, "house_blocks")
+        errors = await _house_block_condition_errors(hass, cat, blocks)
     if errors:
         _invalid(connection, msg, errors)
         return
@@ -512,9 +532,9 @@ def _not_available(connection: websocket_api.ActiveConnection, msg: dict[str, An
     vol.Required("mode"): vol.In([mode.value for mode in Mode]),
 })
 @websocket_api.require_admin
-@callback
-def ws_set_mode(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
-                msg: dict[str, Any]) -> None:
+@websocket_api.async_response
+async def ws_set_mode(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
+                      msg: dict[str, Any]) -> None:
     """An alert's mode (off / log only / live). Kept in runtime state: never reloads."""
     try:
         entry = _need_entry(hass)
@@ -525,8 +545,16 @@ def ws_set_mode(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
     if house.alert(msg["alert_id"]) is None:
         _refused(connection, msg, _Refused("unknown_alert", "That alert no longer exists"))
         return
-    # The mode lives in the runtime (GG-07a); wired once it exists.
-    _not_available(connection, msg, "Changing the mode")
+    runtime = _runtime(entry)
+    if runtime is None:
+        _not_available(connection, msg, "Changing the mode while Glance Glow isn't running")
+        return
+    try:
+        await runtime.async_set_mode(msg["alert_id"], Mode(msg["mode"]))
+    except KeyError:
+        _refused(connection, msg, _Refused("unknown_alert", "That alert no longer exists"))
+        return
+    connection.send_result(msg["id"], {"ok": True})
 
 
 @websocket_api.websocket_command({
@@ -536,9 +564,9 @@ def ws_set_mode(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
     vol.Optional("look"): dict,
 })
 @websocket_api.require_admin
-@callback
-def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
-            msg: dict[str, Any]) -> None:
+@websocket_api.async_response
+async def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
+                  msg: dict[str, Any]) -> None:
     """**Test**: show a state's look (``look`` as being edited, else the alert's) on the alert's
     lights for ten seconds, in any mode. A newer test replaces an older one."""
     try:
@@ -550,14 +578,23 @@ def ws_test(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
     if house.alert(msg["alert_id"]) is None:
         _refused(connection, msg, _Refused("unknown_alert", "That alert no longer exists"))
         return
+    looks = None
     if "look" in msg:
         try:
-            normalise_look(msg["look"])
+            looks = LookSet.single(Look.from_dict(normalise_look(msg["look"])))
         except (TypeError, ValueError) as err:
             _invalid(connection, msg, [FieldError("look", str(err))])
             return
-    # Test overrides run through the runtime and the light driver (GG-07a, GG-08).
-    _not_available(connection, msg, "Test")
+    runtime = _runtime(entry)
+    if runtime is None:
+        _not_available(connection, msg, "Test while Glance Glow isn't running")
+        return
+    try:
+        test = await runtime.async_test(msg["alert_id"], AlertState(msg["state"]), looks)
+    except KeyError:
+        _refused(connection, msg, _Refused("unknown_alert", "That alert no longer exists"))
+        return
+    connection.send_result(msg["id"], {"ok": True, "until": test.expires_at.isoformat()})
 
 
 # ---- history -----------------------------------------------------------------------------------
@@ -572,6 +609,36 @@ def _alert_entities(hass: HomeAssistant, alert_id: str) -> tuple[str | None, lis
     return device.id, [e.entity_id for e in entities]
 
 
+def _alert_log_events(hass: HomeAssistant, alert_id: str, start: datetime,
+                      end: datetime) -> list[dict[str, Any]]:
+    """The runtime's own logbook lines for one alert (``EVENT_LOGBOOK``, keyed by alert id),
+    read from the recorder. Runs in the recorder's executor."""
+    from sqlalchemy import select
+
+    from homeassistant.components.recorder.db_schema import EventData, Events, EventTypes
+    from homeassistant.components.recorder.util import session_scope
+
+    stmt = (
+        select(Events.time_fired_ts, EventData.shared_data)
+        .join(EventTypes, Events.event_type_id == EventTypes.event_type_id)
+        .outerjoin(EventData, Events.data_id == EventData.data_id)
+        .where(EventTypes.event_type == EVENT_LOGBOOK)
+        .where(Events.time_fired_ts >= start.timestamp())
+        .where(Events.time_fired_ts < end.timestamp())
+    )
+    out = []
+    with session_scope(hass=hass, read_only=True) as session:
+        for fired, shared in session.execute(stmt):
+            try:
+                data = json.loads(shared or "{}")
+            except ValueError:
+                continue
+            if data.get("alert_id") == alert_id:
+                out.append({"when": fired, "name": data.get("name"),
+                            "message": data.get("message", ""), "kind": data.get("kind")})
+    return out
+
+
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/history",
     vol.Required("alert_id"): str,
@@ -582,8 +649,8 @@ def _alert_entities(hass: HomeAssistant, alert_id: str) -> tuple[str | None, lis
 @websocket_api.async_response
 async def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
                      msg: dict[str, Any]) -> None:
-    """Recent logbook entries of one alert (its state changes, presses, actions), newest
-    first."""
+    """Recent logbook entries of one alert, newest first: the runtime's lines (state changes
+    with their reason, presses, actions, block errors) and its entities' own entries."""
     try:
         entry = _need_entry(hass)
         house = _need_house(entry)
@@ -596,10 +663,6 @@ async def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnec
     if "logbook" not in hass.config.components or "recorder" not in hass.config.components:
         _not_available(connection, msg, "History (it needs the logbook)")
         return
-    device_id, entity_ids = _alert_entities(hass, msg["alert_id"])
-    if device_id is None:
-        connection.send_result(msg["id"], {"entries": []})
-        return
 
     from homeassistant.components.logbook.helpers import async_determine_event_types
     from homeassistant.components.logbook.processor import EventProcessor
@@ -607,8 +670,17 @@ async def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnec
 
     end = dt_util.utcnow()
     start = end - timedelta(hours=msg["hours"])
-    processor = EventProcessor(
-        hass, async_determine_event_types(hass, entity_ids, [device_id]),
-        entity_ids, [device_id], timestamp=True, include_entity_name=True)
-    entries = await get_instance(hass).async_add_executor_job(processor.get_events, start, end)
-    connection.send_result(msg["id"], {"entries": list(reversed(entries))})
+    recorder = get_instance(hass)
+    entries = await recorder.async_add_executor_job(
+        _alert_log_events, hass, msg["alert_id"], start, end)
+    device_id, entity_ids = _alert_entities(hass, msg["alert_id"])
+    if device_id is not None:
+        processor = EventProcessor(
+            hass, async_determine_event_types(hass, entity_ids, [device_id]),
+            entity_ids, [device_id], timestamp=True, include_entity_name=True)
+        seen = {(round(e["when"], 3), e["message"]) for e in entries}
+        for row in await recorder.async_add_executor_job(processor.get_events, start, end):
+            if (round(row.get("when", 0), 3), row.get("message")) not in seen:
+                entries.append(row)
+    entries.sort(key=lambda e: e.get("when") or 0, reverse=True)
+    connection.send_result(msg["id"], {"entries": entries})
